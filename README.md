@@ -8,7 +8,7 @@ result for each push, including APNs identifiers, rejection reasons and retry ti
 
 ## Quickstart
 
-Requires Rust 1.88 or later. Add the following to your application's manifest.
+Use the current stable Rust toolchain. Add the following to your application's manifest.
 
 ```toml
 [dependencies]
@@ -54,7 +54,7 @@ conversion step.
 | --- | --- | --- |
 | Visible notification | `Payload::alert(title, body)` or `Payload::body(body)` | Add badge, named or critical sound, category, thread ID, interruption level, Focus filter or custom data. |
 | Localized notification | `Payload::from_alert(Alert::new().localized_body("ORDER_READY", &["42"]))` | Title, subtitle and body each support localization arguments. |
-| Silent refresh | `Payload::background().custom("sync", "inbox")?` | Uses background priority 5. Adding a visible field changes automatic routing to alert. |
+| Silent refresh | `Payload::background().custom("sync", "inbox")?` | Use only `content-available` inside `aps` and place custom data at the top level. Silent pushes use priority 5. Adding a visible field changes automatic routing to alert. |
 | Widget or control | `Payload::widgets()` | Uses widgets. For controls, call `.push_type(PushType::Controls)` on the notification. |
 | Live Activity | `LiveActivity::start`, `update`, `end` | Supply the start or update token and the app's ActivityKit state. |
 | Web notification | `Payload::web(title, body, action, &["42"])` | Legacy Safari website push with URL arguments. |
@@ -108,7 +108,9 @@ request frees a slot immediately. Results preserve input order. See
 - Match `Error::Rejected(response)`. Unknown reason strings are preserved.
   `response.is_retryable()` identifies transient rejections. Schedule only the
   affected items, honor `retry_after` and expiration, and use backoff. Apple
-  recommends waiting at least 15 minutes after 5xx responses.
+  recommends waiting at least 15 minutes after 5xx responses. If an error
+  body stalls, is truncated or exceeds the limit, the response retains the
+  HTTP status, identifiers and retry delay. No partial reason is acted upon.
 - `response.should_disable(registered_at_ms)` checks a 410 device rejection
   against registration time in **milliseconds**. Compare against the current
   record for that exact token, topic and environment in the same database

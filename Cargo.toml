@@ -2,11 +2,12 @@
 name = "apns-new"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+authors = ["houseme <housemecn@gmail.com>"]
 description = "Asynchronous Apple Push Notification service client with HTTP/2, rustls, typed payloads and Live Activity broadcasts"
 license = "MIT"
 repository = "https://github.com/houseme/apns"
 homepage = "https://houseme.github.io/apns/"
+documentation = "https://docs.rs/apns-new"
 readme = "README.md"
 keywords = ["apns", "push", "apple", "http2", "notifications"]
 categories = ["api-bindings", "asynchronous", "network-programming"]

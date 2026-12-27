@@ -19,7 +19,7 @@ Statuses reflect the a2 snapshot on 2026-12-27 UTC. Pull requests may change aft
 | [#94](https://github.com/reown-com/a2/pull/94) | Distinguish `InvalidPushType` and `ExpiredToken`. The latter concerns the device and differs from `ExpiredProviderToken`. |
 | [#96](https://github.com/reown-com/a2/pull/96), [#98](https://github.com/reown-com/a2/pull/98) | Use the ring and Tokio versions resolved in this crate’s lockfile. Skip the historical lockfile patches. |
 | [#97](https://github.com/reown-com/a2/pull/97) | Exclude this native TLS backend and its dependency updates entirely. |
-| [#102](https://github.com/reown-com/a2/pull/102), [#103](https://github.com/reown-com/a2/pull/103) | Choose Rust 2024 with a minimum Rust version of 1.88 and owned payloads. Accept string inputs ergonomically without propagating payload lifetimes into application tasks. |
+| [#102](https://github.com/reown-com/a2/pull/102), [#103](https://github.com/reown-com/a2/pull/103) | Use the Rust 2024 edition with owned payloads and test with the current stable toolchain. Accept string inputs ergonomically without propagating payload lifetimes into application tasks. |
 
 ## Closed without merging in a2 (7)
 

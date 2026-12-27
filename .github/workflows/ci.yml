@@ -39,5 +39,3 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo +stable package --locked
-      - run: rustup toolchain install 1.88.0 --profile minimal
-      - run: cargo +1.88.0 check --locked --all-targets

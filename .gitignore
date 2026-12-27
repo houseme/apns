@@ -1,0 +1,10 @@
+/target/
+.env
+.env.*
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.der
+.DS_Store

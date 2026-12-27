@@ -1,0 +1,26 @@
+//! Use an Apple PKCS#12 archive or separate PEM files to send a sandbox notification.
+
+use std::{env, fs};
+
+use apns_new::{Client, Environment, Identity, Notification, Payload};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let identity = match env::var_os("APNS_P12_PATH") {
+        Some(path) => Identity::from_pkcs12(&fs::read(path)?, &env::var("APNS_P12_PASSWORD")?)?,
+        None => Identity::from_pem(
+            &fs::read(env::var("APNS_CERT_PATH")?)?,
+            &fs::read(env::var("APNS_KEY_PATH")?)?,
+        )?,
+    };
+    let client = Client::certificate(Environment::Sandbox, identity)?;
+    let response = client
+        .send(Notification::new(
+            env::var("APNS_DEVICE_TOKEN")?,
+            env::var("APNS_TOPIC")?,
+            Payload::body("Hello from the certificate example"),
+        ))
+        .await?;
+    println!("APNs ID = {:?}", response.apns_id);
+    Ok(())
+}

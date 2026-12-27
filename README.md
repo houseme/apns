@@ -1,0 +1,159 @@
+# apns-new
+
+[Website & payload playground · 中 / EN](https://houseme.github.io/apns/) · [Examples](examples) · [Upstream PR review](UPSTREAM.md) · [CI](https://github.com/houseme/apns/actions/workflows/ci.yml)
+
+Send Apple push notifications from Rust with Tokio, HTTP/2 and rustls. A cloned
+client shares its connection pool and signing cache. You get an individual
+result for each push, including APNs identifiers, rejection reasons and retry timing.
+
+## Quickstart
+
+Requires Rust 1.88 or later. Add the following to your application's manifest.
+
+```toml
+[dependencies]
+apns-new = { git = "https://github.com/houseme/apns" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+The [provider key example](examples/token.rs) reads an unencrypted Apple
+`.p8` file from `APNS_KEY_PATH`. Set `APNS_TEAM_ID`, `APNS_KEY_ID`,
+`APNS_DEVICE_TOKEN` and `APNS_TOPIC` (the app bundle ID). Keep keys outside
+the checkout and use a device token issued for this app in the sandbox.
+
+```rust
+use apns_new::{Client, Environment, Notification, Payload, TokenAuth};
+use std::{env::var, fs};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = fs::read(var("APNS_KEY_PATH")?)?;
+    let auth = TokenAuth::new(&var("APNS_TEAM_ID")?, &var("APNS_KEY_ID")?, &key)?;
+    let client = Client::token(Environment::Sandbox, auth)?;
+    let notification = Notification::new(
+        var("APNS_DEVICE_TOKEN")?,
+        var("APNS_TOPIC")?,
+        Payload::alert("Build complete", "Ready to test.").sound("default"),
+    );
+    let response = client.send(notification).await?;
+    println!("APNs ID = {:?}", response.apns_id);
+    Ok(())
+}
+```
+
+From this repository, `cargo run --example token` submits one real sandbox
+push. The [certificate example](examples/certificate.rs) also sends a sandbox
+push. It takes `APNS_P12_PATH` and `APNS_P12_PASSWORD` for PKCS#12, or
+`APNS_CERT_PATH` and `APNS_KEY_PATH` for a PEM chain and private key.
+The client reads the identity directly. There is no external certificate
+conversion step.
+
+## Choose the payload and route
+
+| Purpose | Start with | Delivery details |
+| --- | --- | --- |
+| Visible notification | `Payload::alert(title, body)` or `Payload::body(body)` | Add badge, named or critical sound, category, thread ID, interruption level, Focus filter or custom data. |
+| Localized notification | `Payload::from_alert(Alert::new().localized_body("ORDER_READY", &["42"]))` | Title, subtitle and body each support localization arguments. |
+| Silent refresh | `Payload::background().custom("sync", "inbox")?` | Uses background priority 5. Adding a visible field changes automatic routing to alert. |
+| Widget or control | `Payload::widgets()` | Uses widgets. For controls, call `.push_type(PushType::Controls)` on the notification. |
+| Live Activity | `LiveActivity::start`, `update`, `end` | Supply the start or update token and the app's ActivityKit state. |
+| Web notification | `Payload::web(title, body, action, &["42"])` | Legacy Safari website push with URL arguments. |
+| Device management | `Payload::mdm(push_magic)` | Supply the exact MDM certificate topic. |
+| Specialized push | `Payload::raw(json)?` | Choose `Voip`, `PushToTalk`, `Location`, `FileProvider`, `Accessory` or `Complication` explicitly. |
+
+Pass an even-length hexadecimal token to `Notification::new`. The client
+doesn't assume a fixed token length. It adds the required topic suffix for
+specialized push types unless already present. Supply the full provisioned
+topic for legacy complications. Your application is responsible for the
+appropriate entitlement, push token, authentication method and app-specific
+JSON schema. A location push requires token authentication.
+
+`Notification::into_request` validates and builds an unsigned request for
+inspection. The device token is in the URI. Avoid logging requests, headers
+or bodies. The limit is 4,096 bytes of compact JSON for ordinary device
+notifications and 5,120 bytes for VoIP or broadcast. Collapse identifiers
+are limited to 64 bytes. Use `.expiration(0)` to request no storage or pass
+a Unix timestamp in seconds. Pass a UUID to `.id(...)` for correlation.
+
+## Credentials and connection lifecycle
+
+- Construct a client once per environment and credential. Use
+  `Environment::Production` for App Store and TestFlight tokens. Rebuild the
+  client when changing provider credentials.
+- `TokenAuth` signs ES256 JWTs with ring and refreshes its cache after 50
+  minutes. A 403 `ExpiredProviderToken` triggers one refresh and resubmission
+  inside the original deadline. A late response cannot evict a newer token.
+- `Client::builder` accepts a provider key, a certificate or a rustls
+  `ResolvesClientCert` for handshake-time selection. TLS 1.2 and 1.3 are
+  enabled by default. `TlsVersion::Tls12` is available for legacy deployments.
+- The default deadline is 20 seconds. HTTP/2 sends idle PINGs at an hour,
+  with no pool idle cutoff. Set `timeout`, `keep_alive_interval` and
+  `pool_idle_timeout` independently.
+- The custom `endpoint` override applies to **all** services. Only configure
+  a trusted HTTPS origin. It receives credentials and private data. Redirects
+  are never followed. Add a DER trust anchor with `add_root_certificate`.
+- TLS uses rustls with an explicit ring provider and WebPKI roots. The
+  dependency check covers normal, build, test and target-specific crates.
+  It rejects OpenSSL and native TLS backends.
+
+## Batch results and retries
+
+`send_batch` accepts an iterator and a nonzero concurrency bound. A completed
+request frees a slot immediately. Results preserve input order. See
+[the local batch example](examples/batch.rs) for a mixed outcome.
+
+- HTTP 200 means APNs accepted the notification. Delivery can still be
+  delayed or dropped. Record `apns_id` for correlation and `apns_unique_id`
+  for sandbox delivery logs when present.
+- Match `Error::Rejected(response)`. Unknown reason strings are preserved.
+  `response.is_retryable()` identifies transient rejections. Schedule only the
+  affected items, honor `retry_after` and expiration, and use backoff. Apple
+  recommends waiting at least 15 minutes after 5xx responses.
+- `response.should_disable(registered_at_ms)` checks a 410 device rejection
+  against registration time in **milliseconds**. Compare against the current
+  record for that exact token, topic and environment in the same database
+  transaction. For `BadDeviceToken`, check the environment and token format.
+- A timeout or broken connection can have an unknown outcome. The client
+  leaves durable queues, deduplication and retries to the application.
+
+## Live Activity broadcasts
+
+[The activity example](examples/activity.rs) creates a simulated channel,
+starts an activity with a channel subscription and publishes a score update.
+For live use, enable broadcasting in the app's capabilities, persist the
+channel ID by environment and bundle ID, and reuse it for the event.
+
+- `create_channel` chooses `StoragePolicy::None` or `MostRecent`. The policy
+  is fixed at creation. Use expiration zero with no storage.
+- `read_channel` and `list_channels` inspect the channels for an app.
+- `broadcast` accepts updates and end events. Use priority 5 or 10 as
+  specified by ActivityKit. Send start events directly to devices.
+- `delete_channel` permanently removes a channel. Stored messages may still arrive.
+
+## Development
+
+```sh
+cargo run --example batch
+cargo run --example activity
+cargo fmt --all --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo doc --locked --all-features --no-deps
+cargo tree --locked --all-features --target all
+cargo package --locked
+```
+
+Both local examples use `Client::mock`. Integration tests generate temporary
+keys in memory and open loopback TLS sockets. Tests need no Apple account.
+The static site lives in [docs/index.html](docs/index.html) and [docs/asset](docs/asset).
+
+## References and license
+
+See Apple's [device requests](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns),
+[response handling](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns),
+[ActivityKit push guide](https://developer.apple.com/documentation/activitykit/starting-and-updating-live-activities-with-activitykit-push-notifications)
+and [channel management](https://developer.apple.com/documentation/usernotifications/sending-channel-management-requests-to-apns).
+The [integration notes](UPSTREAM.md) trace the design to a2, apns-h2 and
+laravel-push-notifications. This crate has its own public API.
+
+[MIT license](LICENSE)

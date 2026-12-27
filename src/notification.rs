@@ -1,0 +1,291 @@
+use std::fmt;
+
+use bytes::Bytes;
+use http::{Request, header::CONTENT_TYPE};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{Error, Payload};
+
+/// Device notification routing. See [Apple's push types](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PushType {
+    /// Visible alerts, sound or badge changes.
+    Alert,
+    /// Silent content refresh.
+    Background,
+    /// A location query. Requires token authentication.
+    Location,
+    /// Incoming voice call.
+    Voip,
+    /// A change in a File Provider extension.
+    FileProvider,
+    /// Mobile device management. Supply the certificate's topic.
+    Mdm,
+    /// ActivityKit start, update or end.
+    LiveActivity,
+    /// Push to Talk service update.
+    PushToTalk,
+    /// Legacy watch complication. Supply the complete provisioned topic.
+    Complication,
+    /// WidgetKit widget or watch complication reload.
+    Widgets,
+    /// Control Center update.
+    Controls,
+    /// Response from a paired accessory.
+    Accessory,
+}
+
+impl PushType {
+    /// Value of the `apns-push-type` header.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Alert => "alert",
+            Self::Background => "background",
+            Self::Location => "location",
+            Self::Voip => "voip",
+            Self::FileProvider => "fileprovider",
+            Self::Mdm => "mdm",
+            Self::LiveActivity => "liveactivity",
+            Self::PushToTalk => "pushtotalk",
+            Self::Complication => "complication",
+            Self::Widgets => "widgets",
+            Self::Controls => "controls",
+            Self::Accessory => "accessory",
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Location => ".location-query",
+            Self::Voip => ".voip",
+            Self::FileProvider => ".pushkit.fileprovider",
+            Self::LiveActivity => ".push-type.liveactivity",
+            Self::PushToTalk => ".voip-ptt",
+            Self::Widgets => ".push-type.widgets",
+            Self::Controls => ".push-type.controls",
+            Self::Accessory => ".push-type.accessory",
+            Self::Alert | Self::Background | Self::Mdm | Self::Complication => "",
+        }
+    }
+}
+
+impl fmt::Display for PushType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// APNs power and delivery urgency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    /// Immediate delivery (10).
+    High = 10,
+    /// Power-aware delivery (5).
+    Normal = 5,
+    /// Avoid waking the device (1).
+    Low = 1,
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (*self as u8).fmt(f)
+    }
+}
+
+/// An owned device push. The device token and notification contents are
+/// excluded from debug output. Validation runs before signing or network I/O.
+#[derive(Clone)]
+#[must_use]
+pub struct Notification {
+    device: String,
+    topic: String,
+    payload: Payload,
+    kind: PushType,
+    priority: Option<Priority>,
+    expiration: Option<u64>,
+    collapse_id: Option<String>,
+    id: Option<Uuid>,
+}
+
+impl fmt::Debug for Notification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notification")
+            .field("push_type", &self.kind)
+            .field("priority", &self.priority)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Notification {
+    /// Target a hex-encoded device token. A bundle ID is expanded with the
+    /// push-type suffix when needed. Already qualified topics pass through.
+    /// Supply the full provisioned topic for MDM and legacy complications.
+    ///
+    /// Silent, WidgetKit, MDM and Live Activity payloads are recognized by
+    /// their keys. For other specialized messages, set [Self::push_type].
+    pub fn new(
+        device: impl Into<String>,
+        topic: impl Into<String>,
+        payload: impl Into<Payload>,
+    ) -> Self {
+        let payload = payload.into();
+        let data = payload.as_json();
+        let aps = &data["aps"];
+        let kind = if data.get("mdm").is_some() {
+            PushType::Mdm
+        } else if aps.get("event").is_some() {
+            PushType::LiveActivity
+        } else if aps["content-changed"] == true {
+            PushType::Widgets
+        } else if aps["content-available"] == 1 && !visible(aps) {
+            PushType::Background
+        } else {
+            PushType::Alert
+        };
+        Self {
+            device: device.into(),
+            topic: topic.into(),
+            payload,
+            kind,
+            priority: None,
+            expiration: None,
+            collapse_id: None,
+            id: None,
+        }
+    }
+
+    /// Select a specific routing type.
+    pub fn push_type(mut self, kind: PushType) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Override the default priority. Background pushes always require 5.
+    pub fn priority(mut self, priority: Priority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Set expiry in Unix seconds. Zero asks APNs to avoid storage.
+    pub fn expiration(mut self, seconds: u64) -> Self {
+        self.expiration = Some(seconds);
+        self
+    }
+
+    /// Merge updates under a single identifier of up to 64 UTF-8 bytes.
+    pub fn collapse_id(mut self, id: impl Into<String>) -> Self {
+        self.collapse_id = Some(id.into());
+        self
+    }
+
+    /// Set a tracking UUID. APNs generates one when omitted.
+    pub fn id(mut self, id: Uuid) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// Construct an unsigned request with a relative path, suitable for tests.
+    /// Its URI and body contain private user data. Avoid logging the request.
+    pub fn into_request(mut self) -> Result<Request<Bytes>, Error> {
+        if self.device.is_empty()
+            || self.device.len() % 2 != 0
+            || !self.device.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::Invalid(
+                "expected a nonempty hexadecimal device token",
+            ));
+        }
+        if self.topic.is_empty() || !self.topic.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::Invalid("invalid APNs topic"));
+        }
+        let data = self.payload.as_json();
+        let aps = &data["aps"];
+        if data.get("mdm").is_some() && self.kind != PushType::Mdm {
+            return Err(Error::Invalid("MDM payload requires the mdm push type"));
+        }
+        match self.kind {
+            PushType::Alert if !visible(aps) => {
+                return Err(Error::Invalid("alert requires an alert, badge or sound"));
+            }
+            PushType::Background => {
+                if aps["content-available"] != 1
+                    || visible(aps)
+                    || self.priority.is_some_and(|p| p != Priority::Normal)
+                {
+                    return Err(Error::Invalid(
+                        "background requires content-available, no visible fields and priority 5",
+                    ));
+                }
+                self.priority = Some(Priority::Normal);
+            }
+            PushType::Mdm
+                if data["mdm"].as_str().is_none_or(str::is_empty)
+                    || data.as_object().is_none_or(|map| map.len() != 1) =>
+            {
+                return Err(Error::Invalid("MDM requires only a nonempty mdm field"));
+            }
+            PushType::Widgets | PushType::Controls
+                if aps["content-changed"] != true || visible(aps) =>
+            {
+                return Err(Error::Invalid(
+                    "widgets and controls require content-changed set to true without visible fields",
+                ));
+            }
+            PushType::LiveActivity => {
+                self.payload.validate_activity()?;
+                if self.priority == Some(Priority::Low) {
+                    return Err(Error::Invalid("Live Activities require priority 5 or 10"));
+                }
+            }
+            _ => {}
+        }
+
+        let suffix = self.kind.suffix();
+        if !self.topic.ends_with(suffix) {
+            self.topic.push_str(suffix);
+        }
+        let mut request = Request::post(format!("/3/device/{}", self.device))
+            .header(CONTENT_TYPE, "application/json")
+            .header("apns-topic", self.topic)
+            .header("apns-push-type", self.kind.as_str());
+        if let Some(priority) = self.priority {
+            request = request.header("apns-priority", priority as u16);
+        }
+        if let Some(expiration) = self.expiration {
+            request = request.header("apns-expiration", expiration);
+        }
+        if let Some(id) = self.id {
+            request = request.header("apns-id", id.to_string());
+        }
+        if let Some(id) = self.collapse_id {
+            if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "collapse ID requires 1–64 bytes without control characters",
+                ));
+            }
+            request = request.header("apns-collapse-id", id.as_bytes());
+        }
+        let bytes = serde_json::to_vec(data)?;
+        let limit = if self.kind == PushType::Voip {
+            5120
+        } else {
+            4096
+        };
+        if bytes.len() > limit {
+            return Err(Error::PayloadTooLarge {
+                actual: bytes.len(),
+                limit,
+            });
+        }
+        Ok(request.body(Bytes::from(bytes))?)
+    }
+}
+
+fn visible(aps: &Value) -> bool {
+    ["alert", "badge", "sound"]
+        .iter()
+        .any(|key| aps.get(key).is_some_and(|v| !v.is_null()))
+}

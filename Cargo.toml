@@ -1,0 +1,46 @@
+[package]
+name = "apns-new"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Asynchronous Apple Push Notification service client with HTTP/2, rustls, typed payloads and Live Activity broadcasts"
+license = "MIT"
+repository = "https://github.com/houseme/apns"
+homepage = "https://houseme.github.io/apns/"
+readme = "README.md"
+keywords = ["apns", "push", "apple", "http2", "notifications"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "UPSTREAM.md", "LICENSE", "Cargo.lock"]
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http = "1"
+http-body-util = "0.1"
+httpdate = "1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http2", "tokio"] }
+p12-keystore = "0.2.1"
+ring = "0.17"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.14", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+uuid = "1"
+webpki-roots = "1"
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http2"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"

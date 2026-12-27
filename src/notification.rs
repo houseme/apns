@@ -206,17 +206,27 @@ impl Notification {
         if data.get("mdm").is_some() && self.kind != PushType::Mdm {
             return Err(Error::Invalid("MDM payload requires the mdm push type"));
         }
+        if aps.get("event").is_some() && self.kind != PushType::LiveActivity {
+            return Err(Error::Invalid(
+                "activity events require the liveactivity push type",
+            ));
+        }
+        if aps.get("content-changed").is_some()
+            && !matches!(self.kind, PushType::Widgets | PushType::Controls)
+        {
+            return Err(Error::Invalid(
+                "content-changed requires widgets or controls",
+            ));
+        }
         match self.kind {
-            PushType::Alert if !visible(aps) => {
-                return Err(Error::Invalid("alert requires an alert, badge or sound"));
-            }
+            PushType::Alert => validate_alert(aps)?,
             PushType::Background => {
                 if aps["content-available"] != 1
-                    || visible(aps)
+                    || !aps.as_object().is_some_and(|fields| fields.len() == 1)
                     || self.priority.is_some_and(|p| p != Priority::Normal)
                 {
                     return Err(Error::Invalid(
-                        "background requires content-available, no visible fields and priority 5",
+                        "background requires only content-available in aps and priority 5",
                     ));
                 }
                 self.priority = Some(Priority::Normal);
@@ -228,10 +238,12 @@ impl Notification {
                 return Err(Error::Invalid("MDM requires only a nonempty mdm field"));
             }
             PushType::Widgets | PushType::Controls
-                if aps["content-changed"] != true || visible(aps) =>
+                if aps["content-changed"] != true
+                    || visible(aps)
+                    || aps.get("content-available").is_some() =>
             {
                 return Err(Error::Invalid(
-                    "widgets and controls require content-changed set to true without visible fields",
+                    "widgets and controls require content-changed without visible or background fields",
                 ));
             }
             PushType::LiveActivity => {
@@ -288,4 +300,52 @@ fn visible(aps: &Value) -> bool {
     ["alert", "badge", "sound"]
         .iter()
         .any(|key| aps.get(key).is_some_and(|v| !v.is_null()))
+}
+
+// Payload::raw and Deserialize preserve unknown keys. Check the standard fields
+// here, after the caller has selected the final push type.
+fn validate_alert(aps: &Value) -> Result<(), Error> {
+    if !visible(aps) {
+        return Err(Error::Invalid("alert requires an alert, badge or sound"));
+    }
+    if let Some(alert) = aps.get("alert")
+        && !alert.is_string()
+        && !alert.as_object().is_some_and(|fields| !fields.is_empty())
+    {
+        return Err(Error::Invalid(
+            "expected an alert string or nonempty dictionary",
+        ));
+    }
+    if aps.get("badge").is_some_and(|badge| !badge.is_u64()) {
+        return Err(Error::Invalid("badge must be a nonnegative integer"));
+    }
+    if let Some(sound) = aps.get("sound")
+        && !sound.is_string()
+        && (sound["critical"] != 1
+            || !sound["name"].is_string()
+            || sound.get("volume").is_some_and(|v| !unit_interval(v)))
+    {
+        return Err(Error::Invalid("invalid APNs sound or critical volume"));
+    }
+    if ["content-available", "mutable-content"]
+        .iter()
+        .any(|key| aps.get(key).is_some_and(|flag| flag != 1))
+    {
+        return Err(Error::Invalid(
+            "content-available and mutable-content must be numeric 1",
+        ));
+    }
+    if aps
+        .get("relevance-score")
+        .is_some_and(|v| !unit_interval(v))
+    {
+        return Err(Error::Invalid(
+            "alert relevance-score must be between 0 and 1",
+        ));
+    }
+    Ok(())
+}
+
+fn unit_interval(value: &Value) -> bool {
+    value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v))
 }

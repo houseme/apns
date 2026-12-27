@@ -186,6 +186,28 @@ impl Payload {
                 "expected Live Activity timestamp and content-state",
             ));
         }
+        if self.as_json().get("mdm").is_some() || aps.get("content-changed").is_some() {
+            return Err(crate::Error::Invalid(
+                "mixed push types in Live Activity payload",
+            ));
+        }
+        if aps.get("stale-date").is_some_and(|v| !v.is_u64())
+            || aps.get("relevance-score").is_some_and(|v| !v.is_number())
+        {
+            return Err(crate::Error::Invalid(
+                "invalid Live Activity stale-date or relevance-score",
+            ));
+        }
+        if let Some(alert) = aps.get("alert") {
+            let valid_line = |line: &Value| line.is_string() || line["loc-key"].is_string();
+            if (alert.get("title").is_none() && alert.get("body").is_none())
+                || ["title", "subtitle", "body"]
+                    .iter()
+                    .any(|key| alert.get(key).is_some_and(|line| !valid_line(line)))
+            {
+                return Err(crate::Error::Invalid("invalid Live Activity alert"));
+            }
+        }
         let token = aps.get("input-push-token");
         let channel = aps.get("input-push-channel");
         match aps["event"].as_str() {
@@ -194,7 +216,7 @@ impl Payload {
                     .as_str()
                     .is_none_or(|s| s.trim().is_empty())
                     || !aps["attributes"].is_object()
-                    || !(aps["alert"].get("title").is_some() || aps["alert"].get("body").is_some())
+                    || aps.get("alert").is_none()
                     || token.is_some_and(|v| v != 1)
                     || channel
                         .is_some_and(|v| !v.as_str().is_some_and(crate::broadcast::valid_channel))
@@ -210,9 +232,12 @@ impl Payload {
                 ));
             }
         }
-        if aps.get("dismissal-date").is_some() && aps["event"] != "end" {
+        if aps
+            .get("dismissal-date")
+            .is_some_and(|v| !v.is_u64() || aps["event"] != "end")
+        {
             return Err(crate::Error::Invalid(
-                "only end events support dismissal-date",
+                "dismissal-date requires a Unix timestamp and an end event",
             ));
         }
         Ok(())

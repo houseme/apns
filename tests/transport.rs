@@ -59,12 +59,13 @@ impl Gateway {
             .unwrap()
     }
 
-    async fn start<F>(
+    async fn start<F, B>(
         client_cert: Option<CertificateDer<'static>>,
         reply: impl Fn(&Request<Bytes>) -> F + Send + Sync + 'static,
     ) -> Self
     where
-        F: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+        F: Future<Output = Response<B>> + Send + 'static,
+        B: hyper::body::Body<Data = Bytes, Error = Infallible> + Send + 'static,
     {
         #[expect(
             deprecated,
@@ -503,4 +504,94 @@ async fn oversized_rejection_body_retains_retry_metadata() {
     assert_eq!(response.apns_id.as_deref(), Some(ID));
     assert_eq!(response.retry_after, Some(Duration::from_secs(60)));
     assert!(response.is_retryable());
+}
+
+#[tokio::test]
+async fn stalled_error_body_preserves_rejection_but_never_infers_a_reason() {
+    use futures_util::{StreamExt, stream};
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let gateway = Gateway::start(None, |request| {
+        let status = if request.headers()["apns-push-type"] == "background" {
+            429
+        } else {
+            200
+        };
+        // Even a complete-looking JSON object must not be trusted before END_STREAM.
+        let body = stream::iter([Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+            br#"{"reason":"Unregistered","timestamp":123}"#,
+        )))])
+        .chain(stream::pending());
+        ready(
+            Response::builder()
+                .status(status)
+                .header("retry-after", "91")
+                .header("apns-id", ID)
+                .body(StreamBody::new(body))
+                .unwrap(),
+        )
+    })
+    .await;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client = gateway.token_client(&key, Duration::from_secs(1));
+    let result = client
+        .send(Notification::new(DEVICE, TOPIC, Payload::background()))
+        .await;
+    let Err(Error::Rejected(rejection)) = result else {
+        panic!("lost rejection headers: {result:?}")
+    };
+    assert_eq!(rejection.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(rejection.apns_id.as_deref(), Some(ID));
+    assert_eq!(rejection.retry_after, Some(Duration::from_secs(91)));
+    assert_eq!(rejection.reason, None);
+    assert_eq!(rejection.timestamp, None);
+    assert!(matches!(
+        client
+            .send(Notification::new(DEVICE, TOPIC, Payload::body("next")))
+            .await,
+        Err(Error::Timeout)
+    ));
+}
+
+#[tokio::test]
+async fn pkcs12_identity_completes_a_mutual_tls_handshake() {
+    use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
+
+    let provider = rcgen::generate_simple_self_signed(vec!["client.example".into()]).unwrap();
+    let mut store = KeyStore::new();
+    let key = PrivateKey::from_der(&provider.signing_key.serialize_der()).unwrap();
+    let cert = Certificate::from_der(provider.cert.der()).unwrap();
+    store.add_entry(
+        "provider",
+        KeyStoreEntry::PrivateKeyChain(PrivateKeyChain::new("key-1", key, [cert])),
+    );
+    let archive = store.writer("test password").write().unwrap();
+    let identity = Identity::from_pkcs12(&archive, "test password").unwrap();
+    let mut gateway =
+        Gateway::start(Some(provider.cert.der().clone()), |_| ready(accepted())).await;
+    let client = Client::builder(Environment::Sandbox)
+        .endpoint(gateway.endpoint)
+        .add_root_certificate(gateway.root)
+        .tls_version(apns_new::TlsVersion::Tls13)
+        .certificate(identity)
+        .build()
+        .unwrap();
+    let location =
+        Notification::new(DEVICE, TOPIC, Payload::new()).push_type(apns_new::PushType::Location);
+    assert!(matches!(
+        client.send(location).await,
+        Err(Error::Invalid(_))
+    ));
+    client
+        .send(Notification::new(DEVICE, TOPIC, Payload::body("hello")))
+        .await
+        .unwrap();
+    let request = gateway.requests.try_recv().unwrap();
+    assert_eq!(
+        request.extensions().get::<rustls::ProtocolVersion>(),
+        Some(&rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert!(!request.headers().contains_key("authorization"));
+    assert_eq!(request.headers()["apns-push-type"], "alert");
 }

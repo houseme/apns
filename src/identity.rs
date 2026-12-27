@@ -1,6 +1,6 @@
 use std::fmt;
 
-use p12_keystore::{KeyStore, KeyStoreEntry};
+use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
 
 use crate::Error;
@@ -40,7 +40,7 @@ impl Identity {
     ///
     /// Multiple identities are rejected to avoid silently choosing the wrong topic.
     pub fn from_pkcs12(pfx: &[u8], password: &str) -> Result<Self, Error> {
-        let store = KeyStore::from_pkcs12(pfx, password)
+        let store = KeyStore::from_pkcs12(pfx, password, Pkcs12ImportPolicy::Strict)
             .map_err(|_| Error::Invalid("invalid PKCS#12 archive or password"))?;
         let mut entries = store.entries().filter_map(|(_, entry)| match entry {
             KeyStoreEntry::PrivateKeyChain(key) => Some(key),
@@ -53,11 +53,11 @@ impl Identity {
             return Err(Error::Invalid("multiple PKCS#12 identities"));
         }
         let chain = identity
-            .chain()
+            .certs()
             .iter()
             .map(|cert| CertificateDer::from(cert.as_der().to_vec()))
             .collect();
-        let key = PrivatePkcs8KeyDer::from(identity.key().to_vec()).into();
+        let key = PrivatePkcs8KeyDer::from(identity.key().as_der().to_vec()).into();
         Ok(Self { chain, key })
     }
 }
@@ -66,7 +66,7 @@ impl Identity {
 mod tests {
     use super::*;
     use crate::{Client, Environment};
-    use p12_keystore::{Certificate, PrivateKeyChain};
+    use p12_keystore::{Certificate, PrivateKey, PrivateKeyChain};
 
     #[test]
     fn pfx_password_and_matching_certificate() {
@@ -76,7 +76,11 @@ mod tests {
         let mut store = KeyStore::new();
         store.add_entry(
             "client",
-            KeyStoreEntry::PrivateKeyChain(PrivateKeyChain::new(&key, [1, 2, 3], [cert])),
+            KeyStoreEntry::PrivateKeyChain(PrivateKeyChain::new(
+                "client-id",
+                PrivateKey::from_der(&key).unwrap(),
+                [cert],
+            )),
         );
         let archive = store.writer("password").write().unwrap();
         let id = Identity::from_pkcs12(&archive, "password").unwrap();
@@ -84,6 +88,30 @@ mod tests {
         Client::certificate(Environment::Sandbox, id).unwrap();
         assert!(Identity::from_pkcs12(&archive, "wrong").is_err());
         assert!(Identity::from_pkcs12(b"garbage", "password").is_err());
+    }
+
+    #[test]
+    fn rejects_archives_with_zero_or_multiple_signing_identities() {
+        let mut store = KeyStore::new();
+        let empty = store.writer("").write().unwrap();
+        assert!(matches!(
+            Identity::from_pkcs12(&empty, ""),
+            Err(Error::Invalid("missing PKCS#12 identity"))
+        ));
+        for name in ["one", "two"] {
+            let pair = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+            let key = PrivateKey::from_der(&pair.signing_key.serialize_der()).unwrap();
+            let cert = Certificate::from_der(pair.cert.der()).unwrap();
+            store.add_entry(
+                name,
+                KeyStoreEntry::PrivateKeyChain(PrivateKeyChain::new(name, key, [cert])),
+            );
+        }
+        let archive = store.writer("password").write().unwrap();
+        assert!(matches!(
+            Identity::from_pkcs12(&archive, "password"),
+            Err(Error::Invalid("multiple PKCS#12 identities"))
+        ));
     }
 
     #[test]

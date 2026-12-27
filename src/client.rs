@@ -10,6 +10,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use rustls::{ClientConfig, RootCertStore, client::ResolvesClientCert};
+use tokio::time::{Instant, timeout_at};
 
 use crate::{Error, ErrorReason, Identity, Notification, Response, TokenAuth};
 
@@ -353,57 +354,75 @@ impl Client {
             .path_and_query(request.uri().path())
             .build()?;
         *request.version_mut() = Version::HTTP_2;
-        tokio::time::timeout(self.0.timeout, async {
-            let mut renewed = false;
-            loop {
-                if let Some(signer) = &self.0.signer {
-                    request
-                        .headers_mut()
-                        .insert(AUTHORIZATION, signer.bearer()?);
+        let deadline = Instant::now()
+            .checked_add(self.0.timeout)
+            .ok_or(Error::Invalid("request timeout is too large"))?;
+        let Some(signer) = &self.0.signer else {
+            return self.exchange(request, service, expected, deadline).await;
+        };
+
+        let authorization = signer.bearer()?;
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, authorization.clone());
+        let result = self
+            .exchange(request.clone(), service, expected, deadline)
+            .await;
+        if matches!(&result, Err(Error::Rejected(r)) if r.status == StatusCode::FORBIDDEN
+            && r.reason == Some(ErrorReason::ExpiredProviderToken))
+        {
+            signer.invalidate_if_matches(&authorization);
+            request
+                .headers_mut()
+                .insert(AUTHORIZATION, signer.bearer()?);
+            return self.exchange(request, service, expected, deadline).await;
+        }
+        result
+    }
+
+    async fn exchange(
+        &self,
+        request: Request<Bytes>,
+        service: Service,
+        expected: StatusCode,
+        deadline: Instant,
+    ) -> Result<http::Response<Bytes>, Error> {
+        let response = match &self.0.transport {
+            Transport::Mock(respond) => respond(&request),
+            Transport::Https(transport) => {
+                if Instant::now() >= deadline {
+                    return Err(Error::Timeout);
                 }
-                let response = match &self.0.transport {
-                    Transport::Mock(respond) => respond(&request),
-                    Transport::Https(transport) => {
-                        let response = transport.request(request.clone().map(Full::new)).await?;
-                        let (parts, body) = response.into_parts();
-                        let limit = if service == Service::Channels {
-                            4 * 1024 * 1024
-                        } else {
-                            64 * 1024
-                        };
-                        // A partial error body cannot justify a token refresh or deactivation.
-                        // Keep the received status, identifiers and Retry-After for the caller.
-                        let body = match Limited::new(body, limit).collect().await {
-                            Ok(collected) => collected.to_bytes(),
-                            Err(_) if parts.status != expected => Bytes::new(),
-                            Err(_) => {
-                                return Err(Error::Protocol(
-                                    "incomplete or oversized response body",
-                                ));
-                            }
-                        };
-                        http::Response::from_parts(parts, body)
+                let response = timeout_at(deadline, transport.request(request.map(Full::new)))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
+                let (parts, body) = response.into_parts();
+                // Channel listings can contain up to 10,000 IDs. Rejections are small.
+                let limit = if service == Service::Channels && parts.status == expected {
+                    4 * 1024 * 1024
+                } else {
+                    64 * 1024
+                };
+                let body = match timeout_at(deadline, Limited::new(body, limit).collect()).await {
+                    Ok(Ok(collected)) => collected.to_bytes(),
+                    // Keep the rejection and its headers but never act on a partial reason.
+                    _ if parts.status != expected => Bytes::new(),
+                    Err(_) => return Err(Error::Timeout),
+                    Ok(Err(_)) => {
+                        return Err(Error::Protocol("incomplete or oversized response body"));
                     }
                 };
-                if response.status() == expected {
-                    return Ok(response);
-                }
-                let rejection =
-                    Response::from_parts(response.status(), response.headers(), response.body());
-                if !renewed
-                    && rejection.status == StatusCode::FORBIDDEN
-                    && rejection.reason == Some(ErrorReason::ExpiredProviderToken)
-                    && let Some(signer) = &self.0.signer
-                {
-                    signer.invalidate_if_matches(&request.headers()[AUTHORIZATION]);
-                    renewed = true;
-                    continue;
-                }
-                return Err(Error::Rejected(rejection));
+                http::Response::from_parts(parts, body)
             }
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
+        };
+        if response.status() != expected {
+            return Err(Error::Rejected(Response::from_parts(
+                response.status(),
+                response.headers(),
+                response.body(),
+            )));
+        }
+        Ok(response)
     }
 }
 

@@ -238,3 +238,127 @@ async fn channel_responses_require_named_fields_and_the_management_origin() {
         ));
     }
 }
+
+#[test]
+fn silent_pushes_keep_application_data_outside_aps() {
+    let request = push(Payload::background().custom("sync", "inbox").unwrap())
+        .into_request()
+        .unwrap();
+    assert_eq!(request.headers()["apns-priority"], "5");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(request.body()).unwrap(),
+        json!({"aps":{"content-available":1},"sync":"inbox"})
+    );
+    for payload in [
+        Payload::background().mutable_content(),
+        Payload::background().category("OPEN"),
+        Payload::raw(json!({"aps":{"content-available":1,"sound":null}})).unwrap(),
+    ] {
+        assert!(push(payload).into_request().is_err());
+    }
+}
+
+#[test]
+fn push_type_overrides_cannot_bypass_specialized_payload_validation() {
+    let activity = LiveActivity::update(123, json!({"score":1})).unwrap();
+    assert!(
+        push(activity)
+            .push_type(PushType::Voip)
+            .into_request()
+            .is_err()
+    );
+    assert!(
+        push(Payload::widgets())
+            .push_type(PushType::Location)
+            .into_request()
+            .is_err()
+    );
+    assert!(
+        push(Payload::widgets().content_available())
+            .into_request()
+            .is_err()
+    );
+}
+
+#[test]
+fn rejects_invalid_raw_alert_fields_without_discarding_future_keys() {
+    for aps in [
+        json!({"alert":42}),
+        json!({"alert":{}}),
+        json!({"badge":"3"}),
+        json!({"sound":false}),
+        json!({"sound":{"critical":1,"name":"default","volume":2}}),
+        json!({"alert":"Hi","content-available":true}),
+        json!({"alert":"Hi","mutable-content":true}),
+        json!({"alert":"Hi","relevance-score":2.0}),
+    ] {
+        assert!(
+            push(Payload::raw(json!({"aps":aps})).unwrap())
+                .into_request()
+                .is_err(),
+            "{aps}"
+        );
+    }
+    let future = json!({"aps":{"alert":"Hi","future-key":true}});
+    let req = push(Payload::raw(future.clone()).unwrap())
+        .into_request()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(req.body()).unwrap(),
+        future
+    );
+}
+
+#[test]
+fn validates_activity_alert_and_optional_fields_after_deserialization() {
+    let activity = LiveActivity::start(
+        2,
+        json!({}),
+        "Trip",
+        json!({}),
+        Alert::new().localized_title("TRIP", &["A"]),
+    )
+    .unwrap();
+    let start = activity.into_payload().into_json();
+    assert!(
+        push(Payload::raw(start.clone()).unwrap())
+            .into_request()
+            .is_ok()
+    );
+    for (key, value) in [
+        ("alert", json!({"title":null})),
+        ("alert", json!({"body":{"loc-key":42}})),
+        ("stale-date", json!("later")),
+        ("relevance-score", json!(true)),
+    ] {
+        let mut raw = start.clone();
+        raw["aps"][key] = value;
+        assert!(
+            push(Payload::raw(raw).unwrap()).into_request().is_err(),
+            "{key}"
+        );
+    }
+    let mut end = LiveActivity::end(12, json!({}))
+        .unwrap()
+        .into_payload()
+        .into_json();
+    end["aps"]["dismissal-date"] = json!("tomorrow");
+    assert!(push(Payload::raw(end).unwrap()).into_request().is_err());
+}
+
+#[tokio::test]
+async fn broadcasts_reject_mixed_envelopes_before_transport() {
+    let client = Client::mock(Environment::Production, |_| {
+        panic!("unexpected network request")
+    });
+    let mut mixed = LiveActivity::update(42, json!({}))
+        .unwrap()
+        .into_payload()
+        .into_json();
+    mixed["mdm"] = json!("magic");
+    let message = apns_new::Broadcast::new(APP, "YQ==", Payload::raw(mixed).unwrap());
+    assert!(matches!(
+        client.broadcast(message).await,
+        Err(Error::Invalid(_))
+    ));
+}

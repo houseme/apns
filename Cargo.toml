@@ -13,7 +13,7 @@ categories = ["api-bindings", "asynchronous", "network-programming"]
 include = ["src/**", "tests/**", "examples/**", "README.md", "UPSTREAM.md", "LICENSE", "Cargo.lock"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
@@ -21,10 +21,10 @@ http-body-util = "0.1"
 httpdate = "1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http2", "tokio"] }
-p12-keystore = "0.2.1"
+p12-keystore = "0.4.4"
 ring = "0.17"
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "1.14", features = ["std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

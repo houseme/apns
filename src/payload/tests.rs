@@ -244,3 +244,40 @@ fn activity_rejects_wrong_dictionary_shapes_and_missing_start_fields() {
     assert!(LiveActivity::start(1, json!({}), " ", json!({}), alert).is_err());
     assert!(LiveActivity::start(1, json!({}), "Route", json!({}), Alert::new()).is_err());
 }
+
+#[test]
+fn activity_alert_checks_nested_localization_arguments_and_sound() {
+    let mut raw = start().into_payload().into_json();
+    let alert = &mut raw["aps"]["alert"];
+    alert["title"]["loc-args"] = json!([]);
+    alert["body"]["loc-args"] = json!(["Line A", "42"]);
+    alert["sound"] = json!("default");
+    raw["aps"]["content-state"]["loc-args"] = json!([42]);
+    assert!(
+        Payload::raw(raw.clone())
+            .unwrap()
+            .validate_activity()
+            .is_ok()
+    );
+
+    for args in [
+        json!("A"),
+        json!([false]),
+        json!(["A", null]),
+        json!([{"key":"A"}]),
+    ] {
+        let mut invalid = raw.clone();
+        invalid["aps"]["alert"]["body"]["loc-args"] = args;
+        assert!(Payload::raw(invalid).unwrap().validate_activity().is_err());
+    }
+    raw["aps"]["alert"]["sound"] = json!(false);
+    assert!(Payload::raw(raw).unwrap().validate_activity().is_err());
+}
+
+#[test]
+fn safari_omits_empty_action_but_preserves_empty_url_arguments() {
+    assert_eq!(
+        Payload::web("News", "Update", "", &[]).into_json(),
+        json!({"aps":{"alert":{"title":"News","body":"Update"},"url-args":[]}})
+    );
+}

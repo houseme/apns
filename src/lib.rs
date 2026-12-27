@@ -20,8 +20,9 @@
 //! # Ok(()) }
 //! ```
 //!
-//! [Client::send_batch] limits concurrent requests. [Client::broadcast] sends Live
-//! Activity updates to subscribers. [Client::mock] provides a network-free client.
+//! [Client::send_stream] yields results on completion. [Client::send_batch] collects
+//! them in input order. [Client::broadcast] sends Live Activity updates to subscribers.
+//! [Client::mock] provides a network-free client.
 
 mod auth;
 mod broadcast;

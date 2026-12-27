@@ -147,6 +147,9 @@ async fn sends_signed_alert_and_background_over_one_connection() {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let client = gateway.token_client(&key, Duration::from_secs(5));
 
+    let omitted = Notification::for_certificate(DEVICE, Payload::body("no topic"));
+    assert!(matches!(client.send(omitted).await, Err(Error::Invalid(_))));
+    assert!(gateway.requests.is_empty());
     let response = client
         .send(Notification::new(
             DEVICE,
@@ -257,7 +260,7 @@ async fn deadline_bounds_a_stalled_stream_and_leaves_the_connection_usable() {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let client = gateway.token_client(&key, Duration::from_secs(1));
 
-    let send = client.send(Notification::new(DEVICE, TOPIC, Payload::background()));
+    let send = client.send(Notification::new(DEVICE, TOPIC, Payload::background()).retry_limit(2));
     let result = timeout(Duration::from_secs(5), send)
         .await
         .expect("client failed to apply the configured request deadline");
@@ -574,6 +577,7 @@ async fn pkcs12_identity_completes_a_mutual_tls_handshake() {
         .endpoint(gateway.endpoint)
         .add_root_certificate(gateway.root)
         .tls_version(apns_new::TlsVersion::Tls13)
+        .keep_alive_while_idle(false)
         .certificate(identity)
         .build()
         .unwrap();
@@ -584,7 +588,10 @@ async fn pkcs12_identity_completes_a_mutual_tls_handshake() {
         Err(Error::Invalid(_))
     ));
     client
-        .send(Notification::new(DEVICE, TOPIC, Payload::body("hello")))
+        .send(Notification::for_certificate(
+            DEVICE,
+            Payload::body("hello"),
+        ))
         .await
         .unwrap();
     let request = gateway.requests.try_recv().unwrap();
@@ -593,5 +600,40 @@ async fn pkcs12_identity_completes_a_mutual_tls_handshake() {
         Some(&rustls::ProtocolVersion::TLSv1_3)
     );
     assert!(!request.headers().contains_key("authorization"));
+    assert!(!request.headers().contains_key("apns-topic"));
     assert_eq!(request.headers()["apns-push-type"], "alert");
+}
+
+#[tokio::test]
+async fn stream_reports_fast_responses_before_a_blocked_stream() {
+    use futures_util::StreamExt;
+    let gate = Arc::new(Notify::new());
+    let blocked = gate.clone();
+    let mut gateway = Gateway::start(None, move |request| {
+        let slow = request.uri().path().ends_with("/01");
+        let blocked = blocked.clone();
+        async move {
+            if slow {
+                blocked.notified().await;
+            }
+            accepted()
+        }
+    })
+    .await;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client = gateway.token_client(&key, Duration::from_secs(5));
+    client
+        .send(Notification::new(DEVICE, TOPIC, Payload::background()))
+        .await
+        .unwrap();
+    gateway.requests.try_recv().unwrap();
+    let pushes = ["01", "02"].map(|token| Notification::new(token, TOPIC, Payload::body("hi")));
+    let mut results = client.send_stream(pushes, NonZeroUsize::new(2).unwrap());
+    let first = timeout(Duration::from_secs(3), results.next())
+        .await
+        .unwrap();
+    assert!(matches!(first, Some((1, Ok(_)))));
+    gate.notify_one();
+    assert!(matches!(results.next().await, Some((0, Ok(_)))));
+    assert!(results.next().await.is_none());
 }

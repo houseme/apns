@@ -6,7 +6,10 @@ use std::{
 };
 
 use http::{HeaderMap, StatusCode, header::RETRY_AFTER};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
+
+pub(crate) const RETRY_SECONDS: [u64; 4] = [10, 60, 300, 1800];
 
 // The protocol uses the exact variant spelling in both directions.
 macro_rules! reasons {
@@ -37,6 +40,14 @@ macro_rules! reasons {
         }
 
         impl ErrorReason {
+            /// A brief explanation for known APNs reasons, suitable for diagnostics.
+            pub const fn description(&self) -> Option<&'static str> {
+                match self {
+                    $(Self::$name => Some($description),)+
+                    Self::Unknown(_) => None,
+                }
+            }
+
             /// The canonical APNs wire value.
             pub fn as_str(&self) -> &str {
                 match self {
@@ -179,6 +190,45 @@ impl Response {
             )
     }
 
+    /// Suggested delay for one rejected device notification, for use with a queue.
+    /// Pass the number of delayed retries already made, starting at zero, and
+    /// the original APNs expiration in Unix seconds (if set).
+    ///
+    /// Delays start at 10, 60, 300 and 1800 seconds, with up to 50% jitter.
+    /// Respect the server's Retry-After and allow at least 15 minutes for 5xx
+    /// or 20 minutes for excessive provider token updates. Returns None on
+    /// permanent failure, no-storage pushes, expiry or exhausted attempts.
+    /// Check registration ownership and expiry again when the job runs.
+    #[must_use]
+    pub fn retry_delay(&self, retries: usize, expiration: Option<u64>) -> Option<Duration> {
+        if !self.is_retryable() || expiration == Some(0) {
+            return None;
+        }
+        let base = *RETRY_SECONDS.get(retries)?;
+        let minimum = if self.reason == Some(ErrorReason::TooManyProviderTokenUpdates) {
+            1200
+        } else if self.status.is_server_error() {
+            900
+        } else {
+            0
+        };
+        let mut random = [0; 2];
+        // Lack of entropy only removes jitter, never the minimum wait.
+        let _ = SystemRandom::new().fill(&mut random);
+        let backoff = Duration::from_secs(base.max(minimum));
+        let floor = backoff.max(self.retry_after.unwrap_or_default());
+        // Add jitter above the server's minimum so throttled devices spread out.
+        let fraction = f64::from(u16::from_le_bytes(random)) / f64::from(u16::MAX);
+        let delay = floor.checked_add(backoff.mul_f64(fraction / 2.0))?;
+        let due = SystemTime::now()
+            .checked_add(delay)?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?;
+        expiration
+            .is_none_or(|expiry| due.as_secs() < expiry)
+            .then_some(delay)
+    }
+
     /// Whether APNs refused this token in the requested environment and topic.
     ///
     /// Check the environment before disabling a `BadDeviceToken` registration.
@@ -301,6 +351,11 @@ mod tests {
             future.reason,
             Some(ErrorReason::Unknown("Future\nCode".into()))
         );
+        assert_eq!(future.reason.as_ref().unwrap().description(), None);
+        assert_eq!(
+            ErrorReason::BadDeviceToken.description(),
+            Some("Check the device token and its environment.")
+        );
         assert_eq!(future.to_string(), r"APNs 400 Bad Request (Future\nCode)");
         assert_eq!(
             response(503, r#"{"reason":"Service Unavailable"}"#).reason,
@@ -352,6 +407,44 @@ mod tests {
         let expired = response(403, r#"{"reason":"ExpiredProviderToken"}"#);
         assert_eq!(expired.reason, Some(ErrorReason::ExpiredProviderToken));
         assert!(!expired.is_invalid_token());
+    }
+
+    #[test]
+    fn retry_budget_respects_time_limits_and_apple_guidance() {
+        let mut busy = response(429, r#"{"reason":"TooManyRequests"}"#);
+        for (retry, minimum) in [10_u64, 60, 300, 1800].into_iter().enumerate() {
+            let delay = busy.retry_delay(retry, None).unwrap();
+            assert!(
+                (Duration::from_secs(minimum)..=Duration::from_secs(minimum * 3 / 2))
+                    .contains(&delay)
+            );
+        }
+        assert_eq!(busy.retry_delay(4, None), None);
+        assert_eq!(busy.retry_delay(0, Some(0)), None);
+        assert_eq!(busy.retry_delay(0, Some(1)), None);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        busy.retry_after = Some(Duration::from_secs(60));
+        assert_eq!(busy.retry_delay(0, Some(now + 60)), None);
+        let wait = busy.retry_delay(0, Some(now + 120)).unwrap();
+        assert!((Duration::from_secs(60)..=Duration::from_secs(65)).contains(&wait));
+        busy.retry_after = Some(Duration::from_secs(u64::MAX));
+        assert_eq!(busy.retry_delay(0, None), None);
+        assert_eq!(response(400, "").retry_delay(0, None), None);
+        assert_eq!(
+            response(503, r#"{"reason":"Unregistered"}"#).retry_delay(0, None),
+            None
+        );
+        assert!(response(500, "").retry_delay(0, None).unwrap().as_secs() >= 900);
+        assert!(
+            response(429, r#"{"reason":"TooManyProviderTokenUpdates"}"#)
+                .retry_delay(0, None)
+                .unwrap()
+                .as_secs()
+                >= 1200
+        );
     }
 
     #[test]

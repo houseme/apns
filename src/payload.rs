@@ -107,6 +107,12 @@ const TITLE: (&str, &str, &str) = ("title", "title-loc-key", "title-loc-args");
 const SUBTITLE: (&str, &str, &str) = ("subtitle", "subtitle-loc-key", "subtitle-loc-args");
 const BODY: (&str, &str, &str) = ("body", "loc-key", "loc-args");
 
+pub(crate) fn string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|args| args.iter().all(Value::is_string))
+}
+
 impl Alert {
     /// Start with no lines set.
     pub fn new() -> Self {
@@ -283,6 +289,8 @@ impl Payload {
     }
 
     /// Construct a legacy Safari website push with URL format arguments.
+    /// Pass an empty action to use Safari's default button label. Supply
+    /// an empty slice if the website URL template has no placeholders.
     pub fn web(
         title: impl Into<String>,
         body: impl Into<String>,
@@ -290,7 +298,10 @@ impl Payload {
         url_args: &[&str],
     ) -> Self {
         let mut payload = Self::alert(title, body);
-        payload.0["aps"]["alert"]["action"] = Value::String(action.into());
+        let action = action.into();
+        if !action.is_empty() {
+            payload.0["aps"]["alert"]["action"] = Value::String(action);
+        }
         payload.field("url-args", json!(url_args))
     }
 

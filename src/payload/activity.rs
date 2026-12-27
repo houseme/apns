@@ -3,7 +3,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Alert, BODY, Payload, PayloadError, SUBTITLE, TITLE};
+use super::{Alert, BODY, Payload, PayloadError, SUBTITLE, TITLE, string_array};
 
 /// An [ActivityKit push](https://developer.apple.com/documentation/activitykit/starting-and-updating-live-activities-with-activitykit-push-notifications).
 /// Dates are Unix seconds. Supply dictionaries or serializable Rust structs
@@ -199,8 +199,13 @@ impl Payload {
             ));
         }
         if let Some(alert) = aps.get("alert") {
-            let valid_line = |line: &Value| line.is_string() || line["loc-key"].is_string();
+            let valid_line = |line: &Value| {
+                line.is_string()
+                    || (line["loc-key"].is_string()
+                        && line.get("loc-args").is_none_or(string_array))
+            };
             if (alert.get("title").is_none() && alert.get("body").is_none())
+                || alert.get("sound").is_some_and(|sound| !sound.is_string())
                 || ["title", "subtitle", "body"]
                     .iter()
                     .any(|key| alert.get(key).is_some_and(|line| !valid_line(line)))

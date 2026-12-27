@@ -50,6 +50,29 @@ fn infers_routing_and_does_not_duplicate_topic_suffixes() {
 }
 
 #[test]
+fn certificate_default_topic_is_opt_in_and_limited_to_app_pushes() {
+    for (payload, kind) in [
+        (Payload::body("News"), "alert"),
+        (Payload::background(), "background"),
+    ] {
+        let request = Notification::for_certificate("00AF", payload.clone())
+            .into_request()
+            .unwrap();
+        assert!(!request.headers().contains_key("apns-topic"));
+        assert_eq!(request.headers()["apns-push-type"], kind);
+        assert_eq!(request.body(), push(payload).into_request().unwrap().body());
+    }
+    for message in [
+        Notification::new("00AF", "", Payload::body("News")),
+        Notification::for_certificate("00AF", Payload::mdm("magic")),
+        Notification::for_certificate("00AF", Payload::widgets()),
+        Notification::for_certificate("00AF", Payload::body("Call")).push_type(PushType::Voip),
+    ] {
+        assert!(matches!(message.into_request(), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
 fn explicit_push_types_use_apple_header_values() {
     for (kind, name, suffix) in [
         (PushType::Accessory, "accessory", ".push-type.accessory"),
@@ -285,6 +308,16 @@ fn rejects_invalid_raw_alert_fields_without_discarding_future_keys() {
     for aps in [
         json!({"alert":42}),
         json!({"alert":{}}),
+        json!({"alert":{"title":42}}),
+        json!({"alert":{"subtitle-loc-key":false}}),
+        json!({"alert":{"loc-key":"ITEM","loc-args":[false]}}),
+        json!({"alert":{"title-loc-args":"one"}}),
+        json!({"alert":{"title":"A","body":"B","action":true},"url-args":[]}),
+        json!({"alert":"Hi","thread-id":false}),
+        json!({"alert":{"title":"A","body":"B"},"url-args":"bad"}),
+        json!({"alert":{"title":"A","body":"B","extra":1},"url-args":[]}),
+        json!({"alert":{"title":"A"},"url-args":[]}),
+        json!({"alert":{"title":"A","body":"B","action":"Show"}}),
         json!({"badge":"3"}),
         json!({"sound":false}),
         json!({"sound":{"critical":1,"name":"default","volume":2}}),
@@ -299,7 +332,12 @@ fn rejects_invalid_raw_alert_fields_without_discarding_future_keys() {
             "{aps}"
         );
     }
-    let future = json!({"aps":{"alert":"Hi","future-key":true}});
+    let safari = json!({"aps":{"alert":{"title":"A","body":"B"},"url-args":[]}});
+    assert!(push(Payload::raw(safari).unwrap()).into_request().is_ok());
+    let future = json!({"aps":{
+        "alert":{"body":"Hi","action-loc-key":null,"future-field":42},
+        "future-key":true
+    }});
     let req = push(Payload::raw(future.clone()).unwrap())
         .into_request()
         .unwrap();
@@ -361,4 +399,111 @@ async fn broadcasts_reject_mixed_envelopes_before_transport() {
         client.broadcast(message).await,
         Err(Error::Invalid(_))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_busy_device_retries_with_the_same_request_and_retry_after() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sent = log.clone();
+    let client = Client::mock(Environment::Sandbox, move |request| {
+        let mut sent = sent.lock().unwrap();
+        let path = request.uri().path();
+        let retry = path.ends_with("/02") && !sent.iter().any(|(_, uri, _, _)| uri == path);
+        sent.push((
+            Instant::now(),
+            path.to_owned(),
+            request.headers().clone(),
+            request.body().clone(),
+        ));
+        if retry {
+            return Response::builder()
+                .status(429)
+                .header("retry-after", "90")
+                .body(Bytes::new())
+                .unwrap();
+        }
+        Response::new(Bytes::new())
+    });
+    let pushes = ["01", "02"].map(|token| {
+        Notification::new(token, APP, Payload::body("hi"))
+            .id(Uuid::nil())
+            .collapse_id("update")
+            .retry_limit(1)
+    });
+    let results = client
+        .send_batch(pushes, NonZeroUsize::new(2).unwrap())
+        .await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(Result::is_ok));
+    let sent = log.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    let busy: Vec<_> = sent
+        .iter()
+        .filter(|(_, uri, _, _)| uri.ends_with("/02"))
+        .collect();
+    assert_eq!(busy.len(), 2);
+    let elapsed = busy[1].0 - busy[0].0;
+    assert!((Duration::from_secs(90)..=Duration::from_millis(95_001)).contains(&elapsed));
+    assert_eq!(busy[0].2, busy[1].2);
+    assert_eq!(busy[0].3, busy[1].3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_stop_at_the_limit_or_expiration_and_skip_permanent_failures() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let client = Client::mock(Environment::Sandbox, move |request| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        let status = if request.uri().path().ends_with("/ff") {
+            400
+        } else {
+            503
+        };
+        Response::builder()
+            .status(status)
+            .body(Bytes::new())
+            .unwrap()
+    });
+    for (message, expected) in [
+        (push(Payload::background()), 1),
+        (push(Payload::background()).retry_limit(1), 2),
+        (push(Payload::background()).retry_limit(u8::MAX), 5),
+        (push(Payload::background()).expiration(0).retry_limit(2), 1),
+        (push(Payload::background()).expiration(1).retry_limit(2), 1),
+        (
+            Notification::new("ff", APP, Payload::background()).retry_limit(2),
+            1,
+        ),
+    ] {
+        assert!(matches!(
+            client.send(message).await,
+            Err(Error::Rejected(_))
+        ));
+        assert_eq!(count.swap(0, Ordering::Relaxed), expected);
+    }
+}
+
+#[tokio::test]
+async fn stream_only_pulls_the_next_window_and_can_be_dropped() {
+    use futures_util::StreamExt;
+    let client = Client::mock(Environment::Production, |_| Response::new(Bytes::new()));
+    let consumed = std::cell::Cell::new(0);
+    let pushes = (0..1000).map(|_| {
+        consumed.set(consumed.get() + 1);
+        push(Payload::background())
+    });
+    let mut results = client.send_stream(pushes, NonZeroUsize::new(2).unwrap());
+    assert_eq!(consumed.get(), 0);
+    assert!(matches!(results.next().await, Some((_, Ok(_)))));
+    drop(results);
+    assert_eq!(consumed.get(), 2);
+    assert!(client.send_batch([], NonZeroUsize::MIN).await.is_empty());
 }

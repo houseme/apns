@@ -1,7 +1,12 @@
-use std::{fmt, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use bytes::Bytes;
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use http::{Request, StatusCode, Uri, Version, header::AUTHORIZATION, uri::Authority};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -10,17 +15,35 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use rustls::{ClientConfig, RootCertStore, client::ResolvesClientCert};
+use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{Error, ErrorReason, Identity, Notification, Response, TokenAuth};
 
 /// APNs environment. Keep each device token in the environment that issued it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Accepts the aps-environment spelling `development` for the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Environment {
     /// Development builds.
+    #[serde(alias = "development")]
     Sandbox,
     /// Distribution builds, including TestFlight.
     Production,
+}
+
+impl std::str::FromStr for Environment {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        match value {
+            "development" | "sandbox" => Ok(Self::Sandbox),
+            "production" => Ok(Self::Production),
+            _ => Err(Error::Invalid(
+                "expected sandbox, development or production",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +94,7 @@ pub struct ClientBuilder {
     timeout: Duration,
     idle: Option<Duration>,
     keep_alive: Option<Duration>,
+    keep_alive_while_idle: bool,
     tls: TlsVersion,
     roots: Vec<Vec<u8>>,
 }
@@ -117,8 +141,9 @@ impl ClientBuilder {
         self
     }
 
-    /// Set the total deadline including connection, response body and token refresh.
-    /// Defaults to 20 seconds.
+    /// Deadline per submission, including connection, response body and any
+    /// provider token refresh. Defaults to 20 seconds. Delayed retries each
+    /// get a fresh deadline. Use Tokio's timeout around send for a total limit.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -134,6 +159,13 @@ impl ClientBuilder {
     /// Pass `None` to disable PINGs.
     pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.keep_alive = interval;
+        self
+    }
+
+    /// Send configured PINGs on idle connections too (the default). Disable
+    /// this to probe only connections with requests in flight.
+    pub fn keep_alive_while_idle(mut self, enabled: bool) -> Self {
+        self.keep_alive_while_idle = enabled;
         self
     }
 
@@ -193,7 +225,7 @@ impl ClientBuilder {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(self.idle)
             .http2_keep_alive_interval(self.keep_alive)
-            .http2_keep_alive_while_idle(self.keep_alive.is_some())
+            .http2_keep_alive_while_idle(self.keep_alive_while_idle)
             .retry_canceled_requests(false)
             .build(connector);
         Ok(Client(Arc::new(Inner {
@@ -264,6 +296,7 @@ impl Client {
             timeout: Duration::from_secs(20),
             idle: None,
             keep_alive: Some(Duration::from_secs(3600)),
+            keep_alive_while_idle: true,
             tls: TlsVersion::Auto,
             roots: Vec::new(),
         }
@@ -295,9 +328,21 @@ impl Client {
     }
 
     /// Submit one notification. Success means APNs accepted the request.
-    /// Only an explicit expired provider token rejection is retried, once.
+    /// An expired provider token is refreshed once per submission. Delayed
+    /// retries require an explicit [Notification::retry_limit].
     pub async fn send(&self, notification: Notification) -> Result<Response, Error> {
-        let request = notification.into_request()?;
+        let expiration = notification.expiration;
+        let limit = if expiration == Some(0) {
+            0
+        } else {
+            usize::from(notification.retry_limit).min(crate::response::RETRY_SECONDS.len())
+        };
+        let mut request = notification.into_request()?;
+        if self.0.signer.is_some() && !request.headers().contains_key("apns-topic") {
+            return Err(Error::Invalid(
+                "token authentication requires an explicit topic",
+            ));
+        }
         if request.headers()["apns-push-type"] == "location"
             && self.0.signer.is_none()
             && matches!(self.0.transport, Transport::Https(_))
@@ -306,9 +351,33 @@ impl Client {
                 "location pushes require token authentication",
             ));
         }
-        let response = self
-            .execute(Service::Device, request, StatusCode::OK)
-            .await?;
+        let mut retries = 0;
+        let response = loop {
+            // The common one-shot path moves the request without a retry copy.
+            let next = (retries < limit).then(|| request.clone());
+            let rejection = match self.execute(Service::Device, request, StatusCode::OK).await {
+                Ok(response) => break response,
+                Err(Error::Rejected(rejection)) => rejection,
+                Err(error) => return Err(error),
+            };
+            let Some(next) = next else {
+                return Err(Error::Rejected(rejection));
+            };
+            let Some(delay) = rejection.retry_delay(retries, expiration) else {
+                return Err(Error::Rejected(rejection));
+            };
+            tokio::time::sleep(delay).await;
+            // A suspended worker may awaken well after its scheduled delay.
+            if let Some(expiry) = expiration
+                && !SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_secs() < expiry)
+            {
+                return Err(Error::Rejected(rejection));
+            }
+            request = next;
+            retries += 1;
+        };
         Ok(Response::from_parts(
             response.status(),
             response.headers(),
@@ -316,25 +385,36 @@ impl Client {
         ))
     }
 
-    /// Send up to `concurrency` notifications at once. Results retain input order,
-    /// including local failures. Dropping the future cancels outstanding work.
+    /// Send lazily with bounded concurrency. Each result carries its zero-based
+    /// input index and is yielded as soon as it finishes. The stream does no
+    /// work unless polled. Dropping it cancels pending work, though APNs may
+    /// already have accepted a submitted request.
+    pub fn send_stream(
+        &self,
+        notifications: impl IntoIterator<Item = Notification>,
+        concurrency: NonZeroUsize,
+    ) -> impl Stream<Item = (usize, Result<Response, Error>)> + Unpin {
+        stream::iter(notifications)
+            .enumerate()
+            .map(move |(index, notification)| async move { (index, self.send(notification).await) })
+            .buffer_unordered(concurrency.get())
+    }
+
+    /// Collect [Self::send_stream] in input order, including local failures.
     pub async fn send_batch(
         &self,
         notifications: impl IntoIterator<Item = Notification>,
         concurrency: NonZeroUsize,
     ) -> Vec<Result<Response, Error>> {
-        let mut pending = stream::iter(notifications)
-            .enumerate()
-            .map(|(index, notification)| async move { (index, self.send(notification).await) })
-            .buffer_unordered(concurrency.get());
+        let mut pending = self.send_stream(notifications, concurrency);
         let mut outcomes = Vec::new();
         while let Some((index, outcome)) = pending.next().await {
             if index >= outcomes.len() {
-                outcomes.resize_with(index + 1, || Err(Error::Protocol("missing batch outcome")));
+                outcomes.resize_with(index + 1, || None);
             }
-            outcomes[index] = outcome;
+            outcomes[index] = Some(outcome);
         }
-        outcomes
+        outcomes.into_iter().flatten().collect()
     }
 
     pub(crate) async fn execute(
@@ -429,6 +509,26 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_accepts_entitlements_and_serializes_canonically() {
+        for (input, environment, canonical) in [
+            ("development", Environment::Sandbox, "sandbox"),
+            ("sandbox", Environment::Sandbox, "sandbox"),
+            ("production", Environment::Production, "production"),
+        ] {
+            assert_eq!(input.parse::<Environment>().unwrap(), environment);
+            assert_eq!(
+                serde_json::from_value::<Environment>(input.into()).unwrap(),
+                environment
+            );
+            assert_eq!(serde_json::to_value(environment).unwrap(), canonical);
+        }
+        for invalid in ["", "dev", "prod", "testflight"] {
+            assert!(invalid.parse::<Environment>().is_err());
+            assert!(serde_json::from_value::<Environment>(invalid.into()).is_err());
+        }
+    }
 
     #[test]
     fn accepts_only_https_origins() {

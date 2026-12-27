@@ -5,7 +5,7 @@ use http::{Request, header::CONTENT_TYPE};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{Error, Payload};
+use crate::{Error, Payload, payload::string_array};
 
 /// Device notification routing. See [Apple's push types](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,11 +100,12 @@ impl fmt::Display for Priority {
 #[must_use]
 pub struct Notification {
     device: String,
-    topic: String,
+    topic: Option<String>,
     payload: Payload,
     kind: PushType,
     priority: Option<Priority>,
-    expiration: Option<u64>,
+    pub(crate) expiration: Option<u64>,
+    pub(crate) retry_limit: u8,
     collapse_id: Option<String>,
     id: Option<Uuid>,
 }
@@ -131,6 +132,16 @@ impl Notification {
         topic: impl Into<String>,
         payload: impl Into<Payload>,
     ) -> Self {
+        Self {
+            topic: Some(topic.into()),
+            ..Self::for_certificate(device, payload)
+        }
+    }
+
+    /// Let APNs infer the app topic from a single-topic client certificate.
+    /// Only alert and background pushes may omit the topic. Use [Self::new]
+    /// for provider keys, multi-topic certificates and specialized push types.
+    pub fn for_certificate(device: impl Into<String>, payload: impl Into<Payload>) -> Self {
         let payload = payload.into();
         let data = payload.as_json();
         let aps = &data["aps"];
@@ -147,11 +158,12 @@ impl Notification {
         };
         Self {
             device: device.into(),
-            topic: topic.into(),
+            topic: None,
             payload,
             kind,
             priority: None,
             expiration: None,
+            retry_limit: 0,
             collapse_id: None,
             id: None,
         }
@@ -172,6 +184,16 @@ impl Notification {
     /// Set expiry in Unix seconds. Zero asks APNs to avoid storage.
     pub fn expiration(mut self, seconds: u64) -> Self {
         self.expiration = Some(seconds);
+        self
+    }
+
+    /// Opt in to at most four delayed retries of explicit 429/5xx rejections.
+    /// Zero (the default) returns the first rejection. No delayed retry is
+    /// made after an ambiguous transport failure or a zero expiration.
+    /// Waiting occupies this notification's concurrency slot. For long-lived
+    /// jobs use [crate::Response::retry_delay] with your own queue instead.
+    pub fn retry_limit(mut self, retries: u8) -> Self {
+        self.retry_limit = retries;
         self
     }
 
@@ -197,9 +219,6 @@ impl Notification {
             return Err(Error::Invalid(
                 "expected a nonempty hexadecimal device token",
             ));
-        }
-        if self.topic.is_empty() || !self.topic.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Error::Invalid("invalid APNs topic"));
         }
         let data = self.payload.as_json();
         let aps = &data["aps"];
@@ -255,14 +274,23 @@ impl Notification {
             _ => {}
         }
 
-        let suffix = self.kind.suffix();
-        if !self.topic.ends_with(suffix) {
-            self.topic.push_str(suffix);
-        }
         let mut request = Request::post(format!("/3/device/{}", self.device))
             .header(CONTENT_TYPE, "application/json")
-            .header("apns-topic", self.topic)
             .header("apns-push-type", self.kind.as_str());
+        if let Some(mut topic) = self.topic {
+            if topic.is_empty() || !topic.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Error::Invalid("invalid APNs topic"));
+            }
+            let suffix = self.kind.suffix();
+            if !topic.ends_with(suffix) {
+                topic.push_str(suffix);
+            }
+            request = request.header("apns-topic", topic);
+        } else if !matches!(self.kind, PushType::Alert | PushType::Background) {
+            return Err(Error::Invalid(
+                "this push type requires an explicit APNs topic",
+            ));
+        }
         if let Some(priority) = self.priority {
             request = request.header("apns-priority", priority as u16);
         }
@@ -310,10 +338,54 @@ fn validate_alert(aps: &Value) -> Result<(), Error> {
     }
     if let Some(alert) = aps.get("alert")
         && !alert.is_string()
-        && !alert.as_object().is_some_and(|fields| !fields.is_empty())
+    {
+        let fields = alert
+            .as_object()
+            .filter(|f| !f.is_empty())
+            .ok_or(Error::Invalid(
+                "expected an alert string or nonempty dictionary",
+            ))?;
+        for (key, value) in fields {
+            let valid = match key.as_str() {
+                // Legacy clients may use null for these localization fields.
+                "title-loc-key" | "title-loc-args" | "action-loc-key" if value.is_null() => true,
+                "title" | "subtitle" | "body" | "action" | "launch-image" | "title-loc-key"
+                | "subtitle-loc-key" | "loc-key" | "action-loc-key" => value.is_string(),
+                "title-loc-args" | "subtitle-loc-args" | "loc-args" => string_array(value),
+                _ => true,
+            };
+            if !valid {
+                return Err(Error::Invalid(
+                    "invalid alert text or localization arguments",
+                ));
+            }
+        }
+    }
+    if [
+        "thread-id",
+        "category",
+        "target-content-id",
+        "filter-criteria",
+        "interruption-level",
+    ]
+    .iter()
+    .any(|key| aps.get(key).is_some_and(|value| !value.is_string()))
+    {
+        return Err(Error::Invalid("expected a string for APNs alert metadata"));
+    }
+    let alert = &aps["alert"];
+    if (aps.get("url-args").is_some() || alert.get("action").is_some())
+        && !(aps["url-args"].is_array()
+            && alert["title"].is_string()
+            && alert["body"].is_string()
+            && alert.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "title" | "body" | "action"))
+            }))
     {
         return Err(Error::Invalid(
-            "expected an alert string or nonempty dictionary",
+            "Safari requires title, body, optional action and a url-args array",
         ));
     }
     if aps.get("badge").is_some_and(|badge| !badge.is_u64()) {

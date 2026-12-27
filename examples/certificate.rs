@@ -14,13 +14,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?,
     };
     let client = Client::certificate(Environment::Sandbox, identity)?;
-    let response = client
-        .send(Notification::new(
-            env::var("APNS_DEVICE_TOKEN")?,
-            env::var("APNS_TOPIC")?,
-            Payload::body("Hello from the certificate example"),
-        ))
-        .await?;
+    let token = env::var("APNS_DEVICE_TOKEN")?;
+    let body = Payload::body("Hello from the certificate example");
+    let notification = match env::var("APNS_TOPIC") {
+        Ok(topic) => Notification::new(token, topic, body),
+        Err(env::VarError::NotPresent) => Notification::for_certificate(token, body),
+        Err(error) => return Err(error.into()),
+    };
+    let response = client.send(notification).await?;
     println!("APNs ID = {:?}", response.apns_id);
     Ok(())
 }

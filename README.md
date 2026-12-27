@@ -41,12 +41,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-From this repository, `cargo run --example token` submits one real sandbox
-push. The [certificate example](examples/certificate.rs) also sends a sandbox
-push. It takes `APNS_P12_PATH` and `APNS_P12_PASSWORD` for PKCS#12, or
-`APNS_CERT_PATH` and `APNS_KEY_PATH` for a PEM chain and private key.
-The client reads the identity directly. There is no external certificate
-conversion step.
+### Test a device from the terminal
+
+Run `cargo run --example token -- --help` without credentials. The commands
+below each send **one real push**. Use test data only. Arguments can appear
+in shell history. Keep tokens and keys out of the command line.
+
+```sh
+export APNS_ENVIRONMENT=sandbox
+cargo run --example token -- --title "Dispatch" --body "Your order shipped"
+cargo run --example token -- --background --data '{"sync":"inbox"}'
+```
+
+The example accepts either `APNS_KEY_PATH` or `APNS_PRIVATE_KEY` containing
+the PEM text, including literal `\n` line breaks. The default environment
+is sandbox. `development` is the equivalent entitlement spelling.
+Choose `production` explicitly for a TestFlight or App Store token.
+
+The [certificate example](examples/certificate.rs) uses the sandbox. Provide
+`APNS_P12_PATH` and `APNS_P12_PASSWORD` for PKCS#12, or `APNS_CERT_PATH`
+and `APNS_KEY_PATH` for a PEM chain and private key. With a single-topic
+certificate, omit `APNS_TOPIC` for an ordinary alert or background push.
+In Rust, use `Notification::for_certificate(device, payload)` for this case.
+Provider keys, multi-topic certificates and specialized pushes need an
+explicit topic.
 
 ## Choose the payload and route
 
@@ -57,7 +75,7 @@ conversion step.
 | Silent refresh | `Payload::background().custom("sync", "inbox")?` | Use only `content-available` inside `aps` and place custom data at the top level. Silent pushes use priority 5. Adding a visible field changes automatic routing to alert. |
 | Widget or control | `Payload::widgets()` | Uses widgets. For controls, call `.push_type(PushType::Controls)` on the notification. |
 | Live Activity | `LiveActivity::start`, `update`, `end` | Supply the start or update token and the app's ActivityKit state. |
-| Web notification | `Payload::web(title, body, action, &["42"])` | Legacy Safari website push with URL arguments. |
+| Web notification | `Payload::web(title, body, action, &["42"])` | Legacy Safari website push. Pass an empty action to use Safari's default button. |
 | Device management | `Payload::mdm(push_magic)` | Supply the exact MDM certificate topic. |
 | Specialized push | `Payload::raw(json)?` | Choose `Voip`, `PushToTalk`, `Location`, `FileProvider`, `Accessory` or `Complication` explicitly. |
 
@@ -86,9 +104,11 @@ a Unix timestamp in seconds. Pass a UUID to `.id(...)` for correlation.
 - `Client::builder` accepts a provider key, a certificate or a rustls
   `ResolvesClientCert` for handshake-time selection. TLS 1.2 and 1.3 are
   enabled by default. `TlsVersion::Tls12` is available for legacy deployments.
-- The default deadline is 20 seconds. HTTP/2 sends idle PINGs at an hour,
-  with no pool idle cutoff. Set `timeout`, `keep_alive_interval` and
-  `pool_idle_timeout` independently.
+- The deadline defaults to 20 seconds per submission including a provider
+  token refresh. The pool keeps idle connections and sends hourly PINGs by
+  default. Set `keep_alive_while_idle(false)` to probe only when requests
+  are active or `keep_alive_interval(None)` to disable PINGs. Configure pool
+  lifetime independently with `pool_idle_timeout`.
 - The custom `endpoint` override applies to **all** services. Only configure
   a trusted HTTPS origin. It receives credentials and private data. Redirects
   are never followed. Add a DER trust anchor with `add_root_certificate`.
@@ -98,9 +118,28 @@ a Unix timestamp in seconds. Pass a UUID to `.id(...)` for correlation.
 
 ## Batch results and retries
 
-`send_batch` accepts an iterator and a nonzero concurrency bound. A completed
-request frees a slot immediately. Results preserve input order. See
-[the local batch example](examples/batch.rs) for a mixed outcome.
+Use `send_stream` for large inputs. It pulls lazily and yields each
+`(input_index, result)` on completion, so one slow device cannot delay
+handling a faster device's reply. Poll it with `futures_util::StreamExt`.
+Use `send_batch` to collect the same results in input order. Both accept
+an iterator and a nonzero concurrency bound. The [batch example](examples/batch.rs)
+handles mixed results without credentials.
+
+Delayed retries are **off by default**. Set `notification.retry_limit(2)` to
+retry an explicitly rejected device push up to twice. The client reuses the
+encoded body and any provided notification ID. It never repeats a successful
+device's push or automatically retries an uncertain transport failure.
+Delays start at 10, 60, 300 and 1800 seconds (four retries maximum), subject
+to Retry-After, a 15-minute minimum for 5xx and 20 minutes for excessive
+provider token updates. Jitter adds up to half the backoff. A zero expiration
+disables delayed retries. The client checks expiry before and after waiting.
+
+Each delayed retry gets a fresh request deadline. Backoff occupies one
+concurrency slot. Wrap the send in `tokio::time::timeout` to cap total time.
+For durable delivery, leave inline retries off and use
+`response.retry_delay(retries_already_made, expiration)` to schedule the
+specific device in your queue. Recheck ownership, registration, topic,
+environment and expiration at dispatch. Never retry an entire partial batch.
 
 - HTTP 200 means APNs accepted the notification. Delivery can still be
   delayed or dropped. Record `apns_id` for correlation and `apns_unique_id`
@@ -116,7 +155,7 @@ request frees a slot immediately. Results preserve input order. See
   record for that exact token, topic and environment in the same database
   transaction. For `BadDeviceToken`, check the environment and token format.
 - A timeout or broken connection can have an unknown outcome. The client
-  leaves durable queues, deduplication and retries to the application.
+  leaves durable queues and deduplication to the application.
 
 ## Live Activity broadcasts
 
@@ -140,6 +179,7 @@ cargo run --example activity
 cargo fmt --all --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
+cargo test --locked --examples
 cargo doc --locked --all-features --no-deps
 cargo tree --locked --all-features --target all
 cargo package --locked

@@ -11,7 +11,7 @@ Statuses reflect the a2 snapshot on 2026-12-27 UTC. Pull requests may change aft
 | PRs | Decision |
 | --- | --- |
 | [#85](https://github.com/reown-com/a2/pull/85) | Synchronize provider token generation and expiry checks across clones. Concurrent callers share a cached signature. |
-| [#87](https://github.com/reown-com/a2/pull/87) | Reuse pooled HTTP/2 connections. Expose idle timeout and HTTP/2 keep-alive settings separately. |
+| [#87](https://github.com/reown-com/a2/pull/87) | Reuse pooled HTTP/2 connections. Set the pool cutoff, PING interval and idle PING behavior independently. |
 | [#88](https://github.com/reown-com/a2/pull/88) | Encode notification grouping as `aps.thread-id`, independently of the transport collapse identifier. |
 | [#90](https://github.com/reown-com/a2/pull/90), [#91](https://github.com/reown-com/a2/pull/91) | Support a TLS 1.2 override for certificate compatibility and a rustls client certificate resolver for external signers. |
 | [#92](https://github.com/reown-com/a2/pull/92), [#109](https://github.com/reown-com/a2/pull/109) | Map `complication` and `widgets` to distinct push types. The [WidgetKit PR head](https://github.com/reown-com/a2/commit/6b6be0a1be52c85daed80735efc092e8f44df54d) also adds an environment key error and preserves unrecognized reasons. Keep those reasons intact. |
@@ -39,7 +39,7 @@ Statuses reflect the a2 snapshot on 2026-12-27 UTC. Pull requests may change aft
 | [#2](https://github.com/reown-com/a2/pull/2), [#32](https://github.com/reown-com/a2/pull/32), [#44](https://github.com/reown-com/a2/pull/44), [#62](https://github.com/reown-com/a2/pull/62) | Sign ES256 provider tokens from a P-256 key and cache them across requests. Use ring for signing and for rustls. |
 | [#3](https://github.com/reown-com/a2/pull/3), [#7](https://github.com/reown-com/a2/pull/7), [#57](https://github.com/reown-com/a2/pull/57), [#71](https://github.com/reown-com/a2/pull/71) | Support mutable content, cloneable messages, Safari action and URL arguments, critical sound dictionaries and custom data. |
 | [#11](https://github.com/reown-com/a2/pull/11), [#28](https://github.com/reown-com/a2/pull/28), [#47](https://github.com/reown-com/a2/pull/47), [#79](https://github.com/reown-com/a2/pull/79) | Preserve rejection reasons in diagnostics, use nonrecursive error formatting and return errors for invalid requests. |
-| [#13](https://github.com/reown-com/a2/pull/13), [#35](https://github.com/reown-com/a2/pull/35), [#64](https://github.com/reown-com/a2/pull/64), [#72](https://github.com/reown-com/a2/pull/72) | Allow a topic with certificate authentication. Accept PEM components and support payload deserialization. Compile the examples with the library. |
+| [#13](https://github.com/reown-com/a2/pull/13), [#35](https://github.com/reown-com/a2/pull/35), [#64](https://github.com/reown-com/a2/pull/64), [#72](https://github.com/reown-com/a2/pull/72) | Use an explicit topic or opt into APNs topic inference for a single-topic certificate. Accept PEM components and support payload deserialization. Compile the examples with the library. |
 | [#25](https://github.com/reown-com/a2/pull/25), [#43](https://github.com/reown-com/a2/pull/43) | Favor messages that an async task can own. No dependency on the historical service trait or borrowed builder hierarchy. |
 | [#29](https://github.com/reown-com/a2/pull/29), [#48](https://github.com/reown-com/a2/pull/48), [#56](https://github.com/reown-com/a2/pull/56), [#63](https://github.com/reown-com/a2/pull/63), [#83](https://github.com/reown-com/a2/pull/83), [#84](https://github.com/reown-com/a2/pull/84) | Resolve current dependencies together. Historical release metadata, edition migrations and version pins belong to their original branches. |
 | [#36](https://github.com/reown-com/a2/pull/36), [#37](https://github.com/reown-com/a2/pull/37), [#38](https://github.com/reown-com/a2/pull/38) | Keep test utilities out of runtime dependencies and omit obsolete I/O adapters. |
@@ -54,12 +54,15 @@ Statuses reflect the a2 snapshot on 2026-12-27 UTC. Pull requests may change aft
   interruption levels and Live Activity fields such as the dismissal date.
   Keep the APNs request ID and sandbox delivery log identifier distinct.
 - [riseno/laravel-push-notifications at f8803ef](https://github.com/riseno/laravel-push-notifications/tree/f8803efb6ed4b9b9a87350b1d8005e36998dc115)
-  informed preflight validation, per-device outcomes and local testing.
-  Use `Response::is_retryable` for transient rejections and `Response::should_disable`
-  for stale registrations. Retry only eligible failures, respect
-  expiration and compare the APNs invalidation timestamp with the latest
-  registration before disabling a token. The application owns durable queues,
-  device ownership, distributed coordination and framework events.
+  informed environment parsing, the provider-key test command, bounded
+  per-device delivery and queue scheduling. `send_stream` reports results
+  as requests finish. `retry_limit` opts a push into delayed retries and
+  `retry_delay` lets a queue apply the same policy externally.
+  We respect [Apple’s retry guidance](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns)
+  when it requires longer waits. A timeout has an unknown outcome, so an
+  application decides whether to replay it. `should_disable` requires a
+  dated 410 for an older registration. The application owns the registry,
+  durable queue, cross-server coordination and framework events.
 
 All three reference projects use the MIT license. See the notices from
 [WalletConnect](https://github.com/reown-com/a2/blob/b0eb7d5c7f033ec0b4d340b29990a6ef9b21fa40/LICENSE),

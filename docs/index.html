@@ -79,7 +79,7 @@
         <article>
           <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 16h12c6 0 3-10 9-10h5M3 7h6m-6 18h6m6-9c6 0 3 10 9 10h5m-5-10h5m-3-13 3 3-3 3m0 4 3 3-3 3m0 4 3 3-3 3"/></svg>
           <h2 data-zh="可控的批量发送">Bounded batches</h2>
-          <p data-zh="复用 HTTP/2 连接，限制并发请求数，根据 APNs 返回的原因决定下一步。">Reuse HTTP/2 connections, limit in-flight requests, and act on specific APNs rejection reasons.</p>
+          <p data-zh="限制并发数，逐台接收结果。可为暂时被拒绝的设备开启延迟重试。">Limit concurrency, stream results as they arrive, and opt in to retries for temporary rejections.</p>
         </article>
       </div>
     </section>

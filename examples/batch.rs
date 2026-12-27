@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 
 use apns_new::{Client, Environment, Error, Notification, Payload};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::Response;
 
 #[tokio::main]
@@ -27,23 +28,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pushes = registrations.iter().map(|(token, _)| {
         Notification::new(*token, "com.example.app", update.clone()).collapse_id("inbox")
     });
-    let results = client
-        .send_batch(pushes, NonZeroUsize::new(2).unwrap())
-        .await;
-    for (index, (result, (_, registered))) in results.into_iter().zip(registrations).enumerate() {
+    let mut results = client.send_stream(pushes, NonZeroUsize::new(2).unwrap());
+    let mut first_failure = None;
+    while let Some((index, result)) = results.next().await {
+        let (_, registered) = registrations[index];
         match result {
             Ok(_) => println!("Registration {index} accepted"),
             Err(Error::Rejected(r)) if r.should_disable(registered) => {
                 println!("Recheck registration {index} before disabling")
             }
-            Err(Error::Rejected(r)) if r.is_retryable() => {
-                println!(
-                    "Defer registration {index}, Retry-After = {:?}",
-                    r.retry_after
-                )
+            Err(Error::Rejected(r)) if let Some(delay) = r.retry_delay(0, None) => {
+                println!("Schedule registration {index} again in {delay:?}");
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                // Finish the other devices even if one registration fails permanently.
+                first_failure.get_or_insert(error);
+            }
         }
     }
-    Ok(())
+    first_failure.map_or(Ok(()), |error| Err(error.into()))
 }

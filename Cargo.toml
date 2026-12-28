@@ -1,6 +1,6 @@
 [package]
 name = "apns-new"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["houseme <housemecn@gmail.com>"]
 description = "Asynchronous Apple Push Notification service client with HTTP/2, rustls, typed payloads and Live Activity broadcasts"

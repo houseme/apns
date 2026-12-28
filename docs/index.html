@@ -139,13 +139,13 @@
         <div class="start">
           <div class="steps">
             <h3 data-zh="1. 添加依赖">1. Add dependencies</h3>
-            <p data-zh="请使用当前稳定版 Rust，在 Cargo.toml 的 [dependencies] 中添加以下两行。">Use the current stable Rust toolchain. Add these lines under [dependencies] in Cargo.toml.</p>
+            <p data-zh="使用稳定版 Rust，在 Cargo.toml 的 [dependencies] 中添加以下两行。0.1.0 使用 ring，0.1.1 起使用 AWS-LC。">Add these lines under [dependencies] in Cargo.toml. Version 0.1.0 uses ring. AWS-LC requires 0.1.1 or later.</p>
             <div class="panel">
               <div class="code-head">
                 <span>Cargo.toml</span>
                 <button hidden type="button" data-copy="cargo"><svg aria-hidden="true"><use href="#copy"/></svg><span data-zh="复制">Copy</span></button>
               </div>
-              <pre tabindex="0"><code id="cargo">apns-new = { git = "https://github.com/houseme/apns" }
+              <pre tabindex="0"><code id="cargo">apns-new = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
             </div>
             <h3 data-zh="2. 配置沙盒环境">2. Configure the sandbox</h3>

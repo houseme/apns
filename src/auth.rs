@@ -2,12 +2,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::HeaderValue;
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-use rustls_pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
+use rustls::pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
 use serde_json::json;
 use thiserror::Error;
 
@@ -83,9 +83,8 @@ impl TokenAuth {
         {
             return Err(AuthError::InvalidIdentifier);
         }
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &SystemRandom::new())
-                .map_err(|_| AuthError::InvalidKey)?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der)
+            .map_err(|_| AuthError::InvalidKey)?;
         let header = json!({"alg": "ES256", "kid": key_id});
         Ok(Self(Arc::new(Mutex::new(Signer {
             team_id: team_id.to_owned(),
@@ -165,8 +164,8 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, KeyPair, UnparsedPublicKey};
     use base64::engine::general_purpose::STANDARD;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED, KeyPair, UnparsedPublicKey};
 
     use super::*;
 
@@ -206,9 +205,7 @@ mod tests {
         assert_eq!(decode_json(claims), json!({"iss":TEAM,"iat":1_700_000_000}));
         let sig = URL_SAFE_NO_PAD.decode(signature).unwrap();
         assert_eq!(sig.len(), 64);
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &SystemRandom::new())
-                .unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der).unwrap();
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key.public_key())
             .verify(input.as_bytes(), &sig)
             .unwrap();

@@ -7,6 +7,9 @@ use apns_new::{Client, Environment, Identity, Notification, Payload};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let identity = match env::var_os("APNS_P12_PATH") {
+        #[cfg(not(feature = "pkcs12"))]
+        Some(_) => return Err("enable --features pkcs12 to load an archive".into()),
+        #[cfg(feature = "pkcs12")]
         Some(path) => Identity::from_pkcs12(&fs::read(path)?, &env::var("APNS_P12_PASSWORD")?)?,
         None => Identity::from_pem(
             &fs::read(env::var("APNS_CERT_PATH")?)?,

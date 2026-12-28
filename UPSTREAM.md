@@ -17,7 +17,7 @@ Statuses reflect the a2 snapshot on 2026-12-27 UTC. Pull requests may change aft
 | [#92](https://github.com/reown-com/a2/pull/92), [#109](https://github.com/reown-com/a2/pull/109) | Map `complication` and `widgets` to distinct push types. The [WidgetKit PR head](https://github.com/reown-com/a2/commit/6b6be0a1be52c85daed80735efc092e8f44df54d) also adds an environment key error and preserves unrecognized reasons. Keep those reasons intact. |
 | [#93](https://github.com/reown-com/a2/pull/93), [#100](https://github.com/reown-com/a2/pull/100) | Use `api.sandbox.push.apple.com` for sandbox requests. A custom endpoint permits testing against a local APNs stand-in. |
 | [#94](https://github.com/reown-com/a2/pull/94) | Distinguish `InvalidPushType` and `ExpiredToken`. The latter concerns the device and differs from `ExpiredProviderToken`. |
-| [#96](https://github.com/reown-com/a2/pull/96), [#98](https://github.com/reown-com/a2/pull/98) | Use the ring and Tokio versions resolved in this crate’s lockfile. Skip the historical lockfile patches. |
+| [#96](https://github.com/reown-com/a2/pull/96), [#98](https://github.com/reown-com/a2/pull/98) | Use AWS-LC and the current Tokio release. Skip the historical lockfile patches. |
 | [#97](https://github.com/reown-com/a2/pull/97) | Exclude this native TLS backend and its dependency updates entirely. |
 | [#102](https://github.com/reown-com/a2/pull/102), [#103](https://github.com/reown-com/a2/pull/103) | Use the Rust 2024 edition with owned payloads and test with the current stable toolchain. Accept string inputs ergonomically without propagating payload lifetimes into application tasks. |
 
@@ -29,14 +29,14 @@ Statuses reflect the a2 snapshot on 2026-12-27 UTC. Pull requests may change aft
 | [#49](https://github.com/reown-com/a2/pull/49) | Retain the useful parts of this proposal through payload deserialization, localized alerts and separate PEM credentials. |
 | [#95](https://github.com/reown-com/a2/pull/95) | Exclude the same native dependency as in the later update. |
 | [#105](https://github.com/reown-com/a2/pull/105) | Use `rustls-pki-types` for PEM input and Rust 2024. Keep a lockfile for reproducible checks. |
-| [#106](https://github.com/reown-com/a2/pull/106), [#107](https://github.com/reown-com/a2/pull/107) | The first changes fork branding. The second includes the fork’s PKCS#12, connection and payload work. Adopt the relevant behaviors under `apns-new` with ring as the cryptographic provider. |
+| [#106](https://github.com/reown-com/a2/pull/106), [#107](https://github.com/reown-com/a2/pull/107) | The first changes fork branding. The second includes the fork’s PKCS#12, connection and payload work. Adopt the relevant behaviors under `apns-new` with AWS-LC as the cryptographic provider. |
 
 ## Merged in a2 (42)
 
 | PRs | Decision |
 | --- | --- |
 | [#1](https://github.com/reown-com/a2/pull/1), [#22](https://github.com/reown-com/a2/pull/22), [#30](https://github.com/reown-com/a2/pull/30), [#52](https://github.com/reown-com/a2/pull/52), [#61](https://github.com/reown-com/a2/pull/61), [#75](https://github.com/reown-com/a2/pull/75), [#77](https://github.com/reown-com/a2/pull/77) | Use asynchronous Hyper 1 with Tokio, explicit networking support, HTTP/2 and ALPN. |
-| [#2](https://github.com/reown-com/a2/pull/2), [#32](https://github.com/reown-com/a2/pull/32), [#44](https://github.com/reown-com/a2/pull/44), [#62](https://github.com/reown-com/a2/pull/62) | Sign ES256 provider tokens from a P-256 key and cache them across requests. Use ring for signing and for rustls. |
+| [#2](https://github.com/reown-com/a2/pull/2), [#32](https://github.com/reown-com/a2/pull/32), [#44](https://github.com/reown-com/a2/pull/44), [#62](https://github.com/reown-com/a2/pull/62) | Sign ES256 provider tokens from a P-256 key and cache them across requests. Use AWS-LC for signing and for rustls. |
 | [#3](https://github.com/reown-com/a2/pull/3), [#7](https://github.com/reown-com/a2/pull/7), [#57](https://github.com/reown-com/a2/pull/57), [#71](https://github.com/reown-com/a2/pull/71) | Support mutable content, cloneable messages, Safari action and URL arguments, critical sound dictionaries and custom data. |
 | [#11](https://github.com/reown-com/a2/pull/11), [#28](https://github.com/reown-com/a2/pull/28), [#47](https://github.com/reown-com/a2/pull/47), [#79](https://github.com/reown-com/a2/pull/79) | Preserve rejection reasons in diagnostics, use nonrecursive error formatting and return errors for invalid requests. |
 | [#13](https://github.com/reown-com/a2/pull/13), [#35](https://github.com/reown-com/a2/pull/35), [#64](https://github.com/reown-com/a2/pull/64), [#72](https://github.com/reown-com/a2/pull/72) | Use an explicit topic or opt into APNs topic inference for a single-topic certificate. Accept PEM components and support payload deserialization. Compile the examples with the library. |

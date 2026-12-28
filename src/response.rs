@@ -5,8 +5,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use http::{HeaderMap, StatusCode, header::RETRY_AFTER};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const RETRY_SECONDS: [u64; 4] = [10, 60, 300, 1800];

@@ -1,7 +1,8 @@
 use std::fmt;
 
+#[cfg(feature = "pkcs12")]
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 use crate::Error;
 
@@ -39,6 +40,7 @@ impl Identity {
     /// Read a password-protected PKCS#12 archive containing one private identity.
     ///
     /// Multiple identities are rejected to avoid silently choosing the wrong topic.
+    #[cfg(feature = "pkcs12")]
     pub fn from_pkcs12(pfx: &[u8], password: &str) -> Result<Self, Error> {
         let store = KeyStore::from_pkcs12(pfx, password, Pkcs12ImportPolicy::Strict)
             .map_err(|_| Error::Invalid("invalid PKCS#12 archive or password"))?;
@@ -57,7 +59,8 @@ impl Identity {
             .iter()
             .map(|cert| CertificateDer::from(cert.as_der().to_vec()))
             .collect();
-        let key = PrivatePkcs8KeyDer::from(identity.key().as_der().to_vec()).into();
+        let key =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key().as_der().to_vec()).into();
         Ok(Self { chain, key })
     }
 }
@@ -66,8 +69,10 @@ impl Identity {
 mod tests {
     use super::*;
     use crate::{Client, Environment};
+    #[cfg(feature = "pkcs12")]
     use p12_keystore::{Certificate, PrivateKey, PrivateKeyChain};
 
+    #[cfg(feature = "pkcs12")]
     #[test]
     fn pfx_password_and_matching_certificate() {
         let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -90,6 +95,7 @@ mod tests {
         assert!(Identity::from_pkcs12(b"garbage", "password").is_err());
     }
 
+    #[cfg(feature = "pkcs12")]
     #[test]
     fn rejects_archives_with_zero_or_multiple_signing_identities() {
         let mut store = KeyStore::new();

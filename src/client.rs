@@ -198,14 +198,11 @@ impl ClientBuilder {
             TlsVersion::Tls12 => &[&rustls::version::TLS12],
             TlsVersion::Tls13 => &[&rustls::version::TLS13],
         };
-        #[expect(
-            deprecated,
-            reason = "Select ring explicitly without relying on a process-global TLS provider"
-        )]
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(versions)?
-                .with_root_certificates(roots);
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)?
+        .with_root_certificates(roots);
         let (tls, signer) = match credentials {
             Credentials::Token(auth) => (config.with_no_client_auth(), Some(auth)),
             Credentials::Certificate(identity) => (

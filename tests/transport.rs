@@ -17,13 +17,13 @@ use apns_new::{
     Broadcast, Client, Environment, Error, ErrorReason, Identity, LiveActivity, Notification,
     Payload, Priority, StoragePolicy, TokenAuth,
 };
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, server::conn::http2, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use rustls::{
     RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
@@ -67,11 +67,7 @@ impl Gateway {
         F: Future<Output = Response<B>> + Send + 'static,
         B: hyper::body::Body<Data = Bytes, Error = Infallible> + Send + 'static,
     {
-        #[expect(
-            deprecated,
-            reason = "Use the same explicit ring provider as the APNs client"
-        )]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap();
@@ -557,6 +553,7 @@ async fn stalled_error_body_preserves_rejection_but_never_infers_a_reason() {
     ));
 }
 
+#[cfg(feature = "pkcs12")]
 #[tokio::test]
 async fn pkcs12_identity_completes_a_mutual_tls_handshake() {
     use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};

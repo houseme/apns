@@ -10,14 +10,14 @@ Send notifications to Apple devices from async Rust. `apns-new` uses Tokio
 and HTTP/2 to deliver individual pushes, send bounded batches, and broadcast
 Live Activity updates.
 
-[Payload playground](https://houseme.github.io/apns/#playground) · [Examples](examples) · [Releases](https://github.com/houseme/apns/releases)
+[Payload playground](https://houseme.github.io/apns/#playground) · [Examples](examples) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/houseme/apns/releases)
 
 ## Installation
 
 Install [apns-new](https://crates.io/crates/apns-new) from crates.io with stable Rust.
 
 ```sh
-cargo add apns-new@0.1
+cargo add apns-new@0.1.1
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -25,23 +25,14 @@ Or add these dependencies to `Cargo.toml`:
 
 ```toml
 [dependencies]
-apns-new = "0.1"
+apns-new = "0.1.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-### Upgrading from 0.1.0 to 0.1.1
-
-Version 0.1.0 uses ring. Version 0.1.1 switches TLS and ES256 signing to
-**AWS-LC** and requires a native C toolchain. If you require AWS-LC, set
-the minimum version to `"0.1.1"` once it is available on crates.io.
-
-Provider keys (`.p8`) and PEM certificates work by default. **PKCS#12 users**
-must enable the new feature in 0.1.1 to keep using `Identity::from_pkcs12`.
-Replace the `apns-new` dependency above with:
-
-```toml
-apns-new = { version = "0.1.1", features = ["pkcs12"] }
-```
+Version 0.1.1 uses AWS-LC and requires a native C toolchain. Provider keys
+(`.p8`) and PEM certificates work by default. For PKCS#12 archives, run
+`cargo add apns-new@0.1.1 --features pkcs12`. See the [migration notes](CHANGELOG.md#migration)
+when upgrading from 0.1.0.
 
 ## Send a sandbox notification
 

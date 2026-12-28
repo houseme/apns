@@ -4,6 +4,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,25 +16,43 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked
       - run: cargo +stable test --locked --all-features
-      - run: cargo +stable test --locked --examples
+      - run: cargo +stable test --locked --all-features --examples
 
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          pyflakes: false
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo +stable fmt --all --check
-      - name: Check all target dependency trees
+      - name: Enforce AWS-LC across all targets and keep PKCS#12 optional
         shell: bash
         run: |
-          cargo +stable tree --locked --all-features --target all --prefix none > "$RUNNER_TEMP/tree"
-          if grep -Ei '^[^ ]*(openssl|native-tls|hyper-tls)' "$RUNNER_TEMP/tree"; then
+          tree="$RUNNER_TEMP/features"
+          cargo +stable tree --locked --all-features --target all -e features --prefix none > "$tree"
+          grep -Fx 'rustls feature "aws_lc_rs"' "$tree"
+          grep -E '^aws-lc-rs v' "$tree"
+          if grep -Ei '^(ring|[^ ]*openssl[^ ]*|native-tls|hyper-tls) v| feature "ring"' "$tree"; then
             exit 1
           fi
+          cargo +stable tree --locked --target all --prefix none > "$tree"
+          if grep -E '^p12-keystore v' "$tree"; then
+            exit 1
+          fi
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo +stable doc --locked --all-features --no-deps
         env:

@@ -58,7 +58,8 @@ the PEM text, including literal `\n` line breaks. The default environment
 is sandbox. `development` is the equivalent entitlement spelling.
 Choose `production` explicitly for a TestFlight or App Store token.
 
-The [certificate example](examples/certificate.rs) uses the sandbox. Provide
+The [certificate example](examples/certificate.rs) uses the sandbox. Enable
+`--features pkcs12` for .p12 files. PEM and .p8 work by default. Provide
 `APNS_P12_PATH` and `APNS_P12_PASSWORD` for PKCS#12, or `APNS_CERT_PATH`
 and `APNS_KEY_PATH` for a PEM chain and private key. With a single-topic
 certificate, omit `APNS_TOPIC` for an ordinary alert or background push.
@@ -98,7 +99,7 @@ a Unix timestamp in seconds. Pass a UUID to `.id(...)` for correlation.
 - Construct a client once per environment and credential. Use
   `Environment::Production` for App Store and TestFlight tokens. Rebuild the
   client when changing provider credentials.
-- `TokenAuth` signs ES256 JWTs with ring and refreshes its cache after 50
+- `TokenAuth` signs ES256 JWTs with AWS-LC and refreshes its cache after 50
   minutes. A 403 `ExpiredProviderToken` triggers one refresh and resubmission
   inside the original deadline. A late response cannot evict a newer token.
 - `Client::builder` accepts a provider key, a certificate or a rustls
@@ -112,7 +113,7 @@ a Unix timestamp in seconds. Pass a UUID to `.id(...)` for correlation.
 - The custom `endpoint` override applies to **all** services. Only configure
   a trusted HTTPS origin. It receives credentials and private data. Redirects
   are never followed. Add a DER trust anchor with `add_root_certificate`.
-- TLS uses rustls with an explicit ring provider and WebPKI roots. The
+- TLS uses rustls with the explicit aws-lc-rs provider and WebPKI roots. The
   dependency check covers normal, build, test and target-specific crates.
   It rejects OpenSSL and native TLS backends.
 
@@ -199,3 +200,18 @@ The [integration notes](UPSTREAM.md) trace the design to a2, apns-h2 and
 laravel-push-notifications. This crate has its own public API.
 
 [MIT license](LICENSE)
+
+## Publishing apns-new
+
+In [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing),
+register GitHub owner `houseme`, repository `apns`, workflow filename
+`release.yml` and environment `release`. Keep the environment restricted
+to version tags. The workflow requests a temporary token only in the publish
+job. No long-lived registry secret is needed.
+
+1. Merge a new, unpublished package version into `main`.
+2. Run [Release](https://github.com/houseme/apns/actions/workflows/release.yml)
+   manually to rehearse the checks without publishing.
+3. Publish a GitHub Release with a tag matching `v<package-version>` on that
+   commit. A published prerelease also triggers publishing. The job requires
+   the tagged commit to be in `main` and all checks to pass.

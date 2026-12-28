@@ -1,14 +1,14 @@
 name: Release
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -18,24 +18,28 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify crate, version and release source
+        id: source
         shell: bash
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "apns-new") | .version')
-          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
-            [[ "$GITHUB_REF" == "refs/tags/v$version" ]]
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/v$version" ]] || exit 1
             git merge-base --is-ancestor HEAD origin/main
           fi
       - run: cargo publish --registry crates-io --locked --dry-run
 
   publish:
-    if: github.event_name == 'release' && github.repository == 'houseme/apns'
+    if: github.event_name == 'push' && github.repository == 'houseme/apns' && github.event.created && !github.event.deleted
     needs: [checks, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -46,9 +50,43 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - run: cargo publish --registry crates-io --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Confirm the published version and create release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          for attempt in {1..24}; do
+            if curl -fsS --max-time 8 https://index.crates.io/ap/ns/apns-new |
+              jq -es --arg v "$version" 'any(.[]; .vers == $v and .yanked == false)' > /dev/null; then
+              break
+            fi
+            if [[ "$attempt" == 24 ]]; then
+              echo "::error::Published version not visible in the crates.io index"
+              exit 1
+            fi
+            sleep 5
+          done
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" == "$COMMIT" ]] || exit 1
+          flags=(--verify-tag --generate-notes)
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "apns-new $GITHUB_REF_NAME" \
+            --notes "[crates.io](https://crates.io/crates/apns-new/$version) · [API docs](https://docs.rs/apns-new/$version/)" \
+            "${flags[@]}"

@@ -1,6 +1,6 @@
 # apns-new
 
-[Website & payload playground · 中 / EN](https://houseme.github.io/apns/) · [Examples](examples) · [Upstream PR review](UPSTREAM.md) · [CI](https://github.com/houseme/apns/actions/workflows/ci.yml)
+[crates.io](https://crates.io/crates/apns-new) · [API docs](https://docs.rs/apns-new) · [Releases](https://github.com/houseme/apns/releases) · [Website & payload playground · 中 / EN](https://houseme.github.io/apns/) · [Examples](examples) · [Upstream PR review](UPSTREAM.md) · [CI](https://github.com/houseme/apns/actions/workflows/ci.yml)
 
 Send Apple push notifications from Rust with Tokio, HTTP/2 and rustls. A cloned
 client shares its connection pool and signing cache. You get an individual
@@ -8,7 +8,9 @@ result for each push, including APNs identifiers, rejection reasons and retry ti
 
 ## Quickstart
 
-Use the current stable Rust toolchain. Add the following to your application's manifest.
+These examples follow the current `main` branch. Use stable Rust and the
+Git dependency below for the latest API. Check the versioned API docs when
+using the published crate. AWS-LC builds require a native C toolchain.
 
 ```toml
 [dependencies]
@@ -172,6 +174,31 @@ channel ID by environment and bundle ID, and reuse it for the event.
   specified by ActivityKit. Send start events directly to devices.
 - `delete_channel` permanently removes a channel. Stored messages may still arrive.
 
+## Local HTTP/2 load test
+
+From a checkout, run the optimized loopback test. The two positional arguments
+are the number of requests and the maximum number in flight.
+
+```sh
+scripts/stress.sh           # 10,000 requests, concurrency 32
+scripts/stress.sh 50000 64
+```
+
+The test generates a provider key and TLS certificate in memory, connects
+only to localhost, and warms one HTTP/2 connection before measuring.
+No Apple credentials are read and no devices receive a push. The report
+shows completions per second, failures and p50/p95/p99 latency from
+notification construction through receipt of the response. A missing or
+failed request fails the run. The server shares the host with the client,
+so these results describe local throughput, not Apple's delivery capacity.
+
+Limits are 1–1,000,000 requests and 1–1,024 concurrent operations. Without a
+POSIX shell, run the default workload directly with Cargo.
+
+```sh
+cargo test --release --locked --test transport stress_loopback -- --exact --ignored --nocapture
+```
+
 ## Development
 
 ```sh
@@ -212,6 +239,15 @@ job. No long-lived registry secret is needed.
 1. Merge a new, unpublished package version into `main`.
 2. Run [Release](https://github.com/houseme/apns/actions/workflows/release.yml)
    manually to rehearse the checks without publishing.
-3. Publish a GitHub Release with a tag matching `v<package-version>` on that
-   commit. A published prerelease also triggers publishing. The job requires
-   the tagged commit to be in `main` and all checks to pass.
+3. Create and push a new tag named `v<package-version>` on the merged
+   commit. Moving an existing tag does not trigger publishing.
+4. The [release workflow](.github/workflows/release.yml) checks the exact
+   version, ancestry, CI and Cargo dry run before using OIDC to publish.
+5. After the version is visible and not yanked in the crates.io index,
+   a separate job verifies the tag still points to the checked commit and
+   creates the GitHub Release with generated notes and versioned links.
+   SemVer prereleases are marked as prereleases on GitHub.
+
+If the registry upload succeeded but the GitHub Release failed, rerun
+only the failed job. Never move the tag or republish an existing version.
+Manual dispatch skips both write jobs.

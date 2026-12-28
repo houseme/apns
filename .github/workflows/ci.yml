@@ -58,3 +58,5 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo +stable package --locked
+      - name: Exercise loopback HTTP/2 load test
+        run: scripts/stress.sh 200 8

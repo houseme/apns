@@ -634,3 +634,59 @@ async fn stream_reports_fast_responses_before_a_blocked_stream() {
     assert!(matches!(results.next().await, Some((0, Ok(_)))));
     assert!(results.next().await.is_none());
 }
+
+/// Run with scripts/stress.sh. No real APNs endpoints or credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in loopback load test"]
+async fn stress_loopback() {
+    use futures_util::StreamExt;
+    use std::time::Instant;
+
+    let count = std::env::var("APNS_STRESS_COUNT")
+        .unwrap_or_else(|_| "10000".into())
+        .parse::<usize>()
+        .expect("invalid request count");
+    let concurrency = std::env::var("APNS_STRESS_CONCURRENCY")
+        .unwrap_or_else(|_| "32".into())
+        .parse::<NonZeroUsize>()
+        .expect("invalid concurrency");
+    assert!(
+        (1..=1_000_000).contains(&count),
+        "requests must be 1..=1000000"
+    );
+    assert!(concurrency.get() <= 1024, "concurrency must be 1..=1024");
+
+    let mut gateway = Gateway::start(None, |_| ready(accepted())).await;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client = gateway.token_client(&key, Duration::from_secs(10));
+    let push = || Notification::new(DEVICE, TOPIC, Payload::alert("Test", "Loopback"));
+    client.send(push()).await.unwrap();
+    gateway.requests.try_recv().unwrap();
+    let started = vec![std::cell::Cell::new(None); count];
+    let mut latencies = Vec::with_capacity(count);
+    let mut failures = 0;
+    let begin = Instant::now();
+    let requests = started.iter().map(|slot| {
+        slot.set(Some(Instant::now()));
+        push()
+    });
+    let mut replies = client.send_stream(requests, concurrency);
+    while let Some((index, result)) = replies.next().await {
+        latencies.push(started[index].take().unwrap().elapsed());
+        failures += usize::from(result.is_err());
+        while gateway.requests.try_recv().is_ok() {}
+    }
+    let elapsed = begin.elapsed();
+
+    assert_eq!(latencies.len(), count);
+    latencies.sort_unstable();
+    let percentile = |p: usize| latencies[(count * p).div_ceil(100) - 1];
+    println!(
+        "requests={count} concurrency={concurrency} failures={failures} elapsed={elapsed:?} req/s={:.1} p50={:?} p95={:?} p99={:?}",
+        count as f64 / elapsed.as_secs_f64(),
+        percentile(50),
+        percentile(95),
+        percentile(99)
+    );
+    assert_eq!(failures, 0);
+}

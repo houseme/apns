@@ -507,3 +507,23 @@ async fn stream_only_pulls_the_next_window_and_can_be_dropped() {
     assert_eq!(consumed.get(), 2);
     assert!(client.send_batch([], NonZeroUsize::MIN).await.is_empty());
 }
+
+#[tokio::test]
+async fn invalid_batches_yield_to_other_tasks_before_draining_input() {
+    let client = Client::mock(Environment::Sandbox, |_| {
+        panic!("unexpected network request")
+    });
+    let pulled = std::cell::Cell::new(0);
+    let jobs = (0..4096).map(|_| {
+        pulled.set(pulled.get() + 1);
+        Notification::new("invalid", APP, Payload::background())
+    });
+    let (results, observed) = tokio::join!(
+        biased;
+        client.send_batch(jobs, NonZeroUsize::new(8).unwrap()),
+        async { pulled.get() }
+    );
+    assert!(observed < 4096, "batch monopolized the executor");
+    assert_eq!(results.len(), 4096);
+    assert!(results.iter().all(|r| matches!(r, Err(Error::Invalid(_)))));
+}

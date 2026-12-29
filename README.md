@@ -84,6 +84,10 @@ routing to a visible notification.
 
 - **Reuse one client per environment and credential.** Clones share the HTTP/2
   pool and provider token cache. Avoid logging request URIs, bodies, or keys.
+- **Bound total concurrency (unreleased).** Set `Client::builder(environment).max_in_flight(limit)`
+  with a `NonZeroUsize` to share one limit across clones, batches and channel
+  operations. Waiting counts toward the submission timeout. Cancellation
+  and delayed retry sleeps release the slot. The limit also caps each stream’s input window.
 - **Choose how to consume results.** `send_stream` yields each result with its
   input index as it completes. `send_batch` returns results in input order.
   Both limit concurrency.
@@ -105,11 +109,14 @@ and [response handling guide](https://developer.apple.com/documentation/usernoti
 cargo test --locked --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 scripts/stress.sh 10000 32
+APNS_STRESS_LIMIT=128 scripts/stress.sh 100000 512
 ```
 
-The [load test](scripts/stress.sh) sends 10,000 requests with up to 32 in
-flight over a local TLS connection. It reports throughput, failures, and
-p50/p95/p99 latency. No traffic goes to Apple.
+The [load test](scripts/stress.sh) takes a request count and a concurrency
+window. Set `APNS_STRESS_LIMIT` to try a smaller shared limit. Compare throughput,
+failures and p50/p95/p99 on the same host. Latency starts when the stream
+pulls a notification, excluding time waiting in the input iterator.
+Traffic stays on a local TLS connection.
 
 ## License
 

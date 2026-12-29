@@ -1,7 +1,7 @@
 use std::fmt;
 
 use bytes::Bytes;
-use http::{Request, header::CONTENT_TYPE};
+use http::{HeaderName, HeaderValue, Request, header::CONTENT_TYPE};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -274,9 +274,15 @@ impl Notification {
             _ => {}
         }
 
-        let mut request = Request::post(format!("/3/device/{}", self.device))
-            .header(CONTENT_TYPE, "application/json")
-            .header("apns-push-type", self.kind.as_str());
+        let mut path = String::with_capacity("/3/device/".len() + self.device.len());
+        path.push_str("/3/device/");
+        path.push_str(&self.device);
+        let mut request = Request::post(path)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(
+                HeaderName::from_static("apns-push-type"),
+                HeaderValue::from_static(self.kind.as_str()),
+            );
         if let Some(mut topic) = self.topic {
             if topic.is_empty() || !topic.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(Error::Invalid("invalid APNs topic"));
@@ -285,7 +291,7 @@ impl Notification {
             if !topic.ends_with(suffix) {
                 topic.push_str(suffix);
             }
-            request = request.header("apns-topic", topic);
+            request = request.header(HeaderName::from_static("apns-topic"), topic);
         } else if !matches!(self.kind, PushType::Alert | PushType::Background) {
             return Err(Error::Invalid(
                 "this push type requires an explicit APNs topic",

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use http::{Request, StatusCode, Uri, Version, header::AUTHORIZATION, uri::Authority};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Body;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{Client as HyperClient, connect::HttpConnector},
@@ -16,7 +17,10 @@ use hyper_util::{
 };
 use rustls::{ClientConfig, RootCertStore, client::ResolvesClientCert};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
 
 use crate::{Error, ErrorReason, Identity, Notification, Response, TokenAuth};
 
@@ -92,6 +96,7 @@ pub struct ClientBuilder {
     endpoint: Option<String>,
     credentials: Option<Credentials>,
     timeout: Duration,
+    max_in_flight: Option<NonZeroUsize>,
     idle: Option<Duration>,
     keep_alive: Option<Duration>,
     keep_alive_while_idle: bool,
@@ -149,6 +154,15 @@ impl ClientBuilder {
         self
     }
 
+    /// Cap concurrent submissions across this client and all its clones,
+    /// including broadcasts and channel operations. Waiting counts against
+    /// the submission timeout. Delayed retry sleeps do not hold a permit.
+    /// By default only per-batch and HTTP/2 limits apply.
+    pub fn max_in_flight(mut self, limit: NonZeroUsize) -> Self {
+        self.max_in_flight = Some(limit);
+        self
+    }
+
     /// Set how long to retain idle connections. Defaults to no idle cutoff.
     pub fn pool_idle_timeout(mut self, idle: Option<Duration>) -> Self {
         self.idle = idle;
@@ -186,6 +200,14 @@ impl ClientBuilder {
         {
             return Err(Error::Invalid(
                 "timeouts and keep-alive intervals must be positive",
+            ));
+        }
+        if self
+            .max_in_flight
+            .is_some_and(|n| n.get() > Semaphore::MAX_PERMITS)
+        {
+            return Err(Error::Invalid(
+                "max_in_flight exceeds the semaphore capacity",
             ));
         }
         let endpoint = self.endpoint.as_deref().map(parse_endpoint).transpose()?;
@@ -229,6 +251,9 @@ impl ClientBuilder {
             environment: self.environment,
             endpoint,
             timeout: self.timeout,
+            permits: self
+                .max_in_flight
+                .map(|n| (n.get(), Semaphore::new(n.get()))),
             signer,
             transport: Transport::Https(transport),
         })))
@@ -267,6 +292,7 @@ struct Inner {
     environment: Environment,
     endpoint: Option<Authority>,
     timeout: Duration,
+    permits: Option<(usize, Semaphore)>,
     signer: Option<TokenAuth>,
     transport: Transport,
 }
@@ -291,6 +317,7 @@ impl Client {
             endpoint: None,
             credentials: None,
             timeout: Duration::from_secs(20),
+            max_in_flight: None,
             idle: None,
             keep_alive: Some(Duration::from_secs(3600)),
             keep_alive_while_idle: true,
@@ -318,6 +345,7 @@ impl Client {
         Self(Arc::new(Inner {
             environment,
             endpoint: None,
+            permits: None,
             signer: None,
             timeout: Duration::from_secs(20),
             transport: Transport::Mock(Box::new(respond)),
@@ -385,16 +413,26 @@ impl Client {
     /// Send lazily with bounded concurrency. Each result carries its zero-based
     /// input index and is yielded as soon as it finishes. The stream does no
     /// work unless polled. Dropping it cancels pending work, though APNs may
-    /// already have accepted a submitted request.
+    /// already have accepted a submitted request. A configured client limit
+    /// also bounds the number of inputs pulled into each stream.
     pub fn send_stream(
         &self,
         notifications: impl IntoIterator<Item = Notification>,
         concurrency: NonZeroUsize,
     ) -> impl Stream<Item = (usize, Result<Response, Error>)> + Unpin {
-        stream::iter(notifications)
-            .enumerate()
-            .map(move |(index, notification)| async move { (index, self.send(notification).await) })
-            .buffer_unordered(concurrency.get())
+        // Bound the number of allocated futures as well as active HTTP/2 streams.
+        let mut window = concurrency.get();
+        if let Some((limit, _)) = &self.0.permits {
+            window = window.min(*limit);
+        }
+        // Even a stream of local validation failures must yield to other tasks.
+        let mut inputs = notifications.into_iter().enumerate();
+        stream::poll_fn(move |cx| {
+            std::task::ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+            std::task::Poll::Ready(inputs.next())
+        })
+        .map(move |(index, notification)| async move { (index, self.send(notification).await) })
+        .buffer_unordered(window)
     }
 
     /// Collect [Self::send_stream] in input order, including local failures.
@@ -420,6 +458,18 @@ impl Client {
         mut request: Request<Bytes>,
         expected: StatusCode,
     ) -> Result<http::Response<Bytes>, Error> {
+        let deadline = Instant::now()
+            .checked_add(self.0.timeout)
+            .ok_or(Error::Invalid("request timeout is too large"))?;
+        let _permit = match &self.0.permits {
+            Some((_, pool)) => Some(
+                timeout_at(deadline, pool.acquire())
+                    .await
+                    .map_err(|_| Error::Timeout)?
+                    .map_err(|_| Error::Invalid("client concurrency limiter closed"))?,
+            ),
+            None => None,
+        };
         let authority = self
             .0
             .endpoint
@@ -428,12 +478,15 @@ impl Client {
         *request.uri_mut() = Uri::builder()
             .scheme("https")
             .authority(authority)
-            .path_and_query(request.uri().path())
+            .path_and_query(
+                request
+                    .uri()
+                    .path_and_query()
+                    .ok_or(Error::Invalid("missing APNs path"))?
+                    .clone(),
+            )
             .build()?;
         *request.version_mut() = Version::HTTP_2;
-        let deadline = Instant::now()
-            .checked_add(self.0.timeout)
-            .ok_or(Error::Invalid("request timeout is too large"))?;
         let Some(signer) = &self.0.signer else {
             return self.exchange(request, service, expected, deadline).await;
         };
@@ -474,6 +527,9 @@ impl Client {
                     .await
                     .map_err(|_| Error::Timeout)??;
                 let (parts, body) = response.into_parts();
+                if body.is_end_stream() && parts.status == expected {
+                    return Ok(http::Response::from_parts(parts, Bytes::new()));
+                }
                 // Channel listings can contain up to 10,000 IDs. Rejections are small.
                 let limit = if service == Service::Channels && parts.status == expected {
                     4 * 1024 * 1024
@@ -506,6 +562,51 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_counts_toward_timeout_and_backoff_releases_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut client = Client::mock(Environment::Sandbox, move |_| {
+            let status = if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                429
+            } else {
+                200
+            };
+            http::Response::builder()
+                .status(status)
+                .header("retry-after", "90")
+                .body(Bytes::new())
+                .unwrap()
+        });
+        let inner = Arc::get_mut(&mut client.0).unwrap();
+        inner.permits = Some((1, Semaphore::new(1)));
+        let held = client
+            .0
+            .permits
+            .as_ref()
+            .unwrap()
+            .1
+            .acquire()
+            .await
+            .unwrap();
+        let push = || Notification::new("01", "app", crate::Payload::background());
+        assert!(matches!(client.send(push()).await, Err(Error::Timeout)));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        drop(held);
+        let delayed = client.send(push().retry_limit(1));
+        tokio::pin!(delayed);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut delayed)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        client.send(push()).await.unwrap();
+        delayed.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn environment_accepts_entitlements_and_serializes_canonically() {

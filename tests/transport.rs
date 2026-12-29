@@ -49,14 +49,15 @@ struct Gateway {
 
 impl Gateway {
     fn token_client(&self, key: &rcgen::KeyPair, timeout: Duration) -> Client {
+        self.token_builder(key).timeout(timeout).build().unwrap()
+    }
+
+    fn token_builder(&self, key: &rcgen::KeyPair) -> apns_new::ClientBuilder {
         let auth = TokenAuth::from_der("ABCDEFGHIJ", "0123456789", &key.serialize_der()).unwrap();
         Client::builder(Environment::Sandbox)
             .endpoint(self.endpoint.clone())
             .add_root_certificate(self.root.clone())
-            .timeout(timeout)
             .token(auth)
-            .build()
-            .unwrap()
     }
 
     async fn start<F, B>(
@@ -658,7 +659,14 @@ async fn stress_loopback() {
 
     let mut gateway = Gateway::start(None, |_| ready(accepted())).await;
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let client = gateway.token_client(&key, Duration::from_secs(10));
+    let mut builder = gateway.token_builder(&key).timeout(Duration::from_secs(10));
+    let limit = std::env::var("APNS_STRESS_LIMIT")
+        .ok()
+        .map(|s| s.parse::<NonZeroUsize>().expect("invalid client limit"));
+    if let Some(limit) = limit {
+        builder = builder.max_in_flight(limit);
+    }
+    let client = builder.build().unwrap();
     let push = || Notification::new(DEVICE, TOPIC, Payload::alert("Test", "Loopback"));
     client.send(push()).await.unwrap();
     gateway.requests.try_recv().unwrap();
@@ -682,11 +690,74 @@ async fn stress_loopback() {
     latencies.sort_unstable();
     let percentile = |p: usize| latencies[(count * p).div_ceil(100) - 1];
     println!(
-        "requests={count} concurrency={concurrency} failures={failures} elapsed={elapsed:?} req/s={:.1} p50={:?} p95={:?} p99={:?}",
+        "requests={count} concurrency={concurrency} window={} failures={failures} elapsed={elapsed:?} req/s={:.1} p50={:?} p95={:?} p99={:?}",
+        limit.map_or(concurrency, |cap| cap.min(concurrency)),
         count as f64 / elapsed.as_secs_f64(),
         percentile(50),
         percentile(95),
         percentile(99)
     );
     assert_eq!(failures, 0);
+}
+
+#[tokio::test]
+async fn clones_share_capacity_and_cancellation_releases_it() {
+    let mut gateway = Gateway::start(None, |request| {
+        let stall = request.uri().path().ends_with("/01");
+        async move {
+            if stall {
+                pending::<()>().await;
+            }
+            accepted()
+        }
+    })
+    .await;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let client = gateway
+        .token_builder(&key)
+        .max_in_flight(NonZeroUsize::MIN)
+        .build()
+        .unwrap();
+    let pulls = std::cell::Cell::new(0);
+    let jobs = (0..1000).map(|_| {
+        pulls.set(pulls.get() + 1);
+        Notification::new("invalid", TOPIC, Payload::background())
+    });
+    let mut stream = client.send_stream(jobs, NonZeroUsize::MAX);
+    assert!(matches!(
+        futures_util::StreamExt::next(&mut stream).await,
+        Some((0, Err(Error::Invalid(_))))
+    ));
+    drop(stream);
+    assert_eq!(pulls.get(), 1);
+    let other = client.clone();
+    let blocked = tokio::spawn(async move {
+        other
+            .send(Notification::new("01", TOPIC, Payload::background()))
+            .await
+    });
+    let first = timeout(Duration::from_secs(5), gateway.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.uri().path(), "/3/device/01");
+
+    let second = client.send(Notification::new("02", TOPIC, Payload::background()));
+    tokio::pin!(second);
+    assert!(
+        timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    assert!(gateway.requests.is_empty());
+    blocked.abort();
+    assert!(blocked.await.unwrap_err().is_cancelled());
+    timeout(Duration::from_secs(3), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gateway.requests.try_recv().unwrap().uri().path(),
+        "/3/device/02"
+    );
 }

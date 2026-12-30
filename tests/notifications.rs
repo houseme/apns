@@ -527,3 +527,23 @@ async fn invalid_batches_yield_to_other_tasks_before_draining_input() {
     assert_eq!(results.len(), 4096);
     assert!(results.iter().all(|r| matches!(r, Err(Error::Invalid(_)))));
 }
+
+#[test]
+fn shared_payload_keeps_recipient_and_headers_local() {
+    let shared = Payload::alert("Ready", "Order 42").into_shared().unwrap();
+    let first = Notification::new("00", "org.first", shared.clone())
+        .id(Uuid::nil())
+        .into_request()
+        .unwrap();
+    let second = Notification::new("ff", "org.second", shared)
+        .expiration(0)
+        .into_request()
+        .unwrap();
+    assert_eq!(first.body().as_ptr(), second.body().as_ptr());
+    assert_eq!(first.uri().path(), "/3/device/00");
+    assert_eq!(second.uri().path(), "/3/device/ff");
+    assert_eq!(first.headers()["apns-topic"], "org.first");
+    assert_eq!(second.headers()["apns-topic"], "org.second");
+    assert!(!first.headers().contains_key("apns-expiration"));
+    assert!(!second.headers().contains_key("apns-id"));
+}

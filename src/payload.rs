@@ -1,7 +1,8 @@
 //! Owned APNs payloads. Delivery headers and device tokens stay outside the JSON body.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -188,6 +189,7 @@ impl Alert {
 }
 
 /// An owned JSON notification body, independent of its recipient.
+/// Use [Self::into_shared] before cloning a payload for multiple recipients.
 ///
 /// ```
 /// use apns_new::{InterruptionLevel, Payload};
@@ -199,10 +201,28 @@ impl Alert {
 /// assert_eq!(payload.as_json()["order_id"], 42);
 /// # Ok::<(), apns_new::PayloadError>(())
 /// ```
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "Value")]
 #[must_use]
-pub struct Payload(Value);
+pub struct Payload(PayloadData);
+
+#[derive(Clone)]
+enum PayloadData {
+    Owned(Value),
+    Shared(Arc<(Value, Bytes)>),
+}
+
+impl PartialEq for Payload {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_json() == other.as_json()
+    }
+}
+
+impl Serialize for Payload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_struct("Payload", self.as_json())
+    }
+}
 
 impl fmt::Debug for Payload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -212,7 +232,7 @@ impl fmt::Debug for Payload {
 
 impl Default for Payload {
     fn default() -> Self {
-        Self(json!({"aps": {}}))
+        Self::from_object(json!({"aps": {}}))
     }
 }
 
@@ -231,6 +251,35 @@ impl From<Payload> for Value {
 }
 
 impl Payload {
+    fn from_object(json: Value) -> Self {
+        Self(PayloadData::Owned(json))
+    }
+
+    fn edit(self, change: impl FnOnce(&mut Value)) -> Self {
+        let mut json = self.into_json();
+        change(&mut json);
+        Self::from_object(json)
+    }
+
+    /// Encode once before cloning for multiple devices. A subsequent edit
+    /// returns an independent, ordinary payload. Each send still validates
+    /// its push type and byte limit. No device token or headers are shared.
+    pub fn into_shared(self) -> Result<Self, crate::Error> {
+        let PayloadData::Owned(json) = self.0 else {
+            return Ok(self);
+        };
+        let bytes = checked_body(serde_json::to_vec(&json)?.into(), 5120)?;
+        Ok(Self(PayloadData::Shared(Arc::new((json, bytes)))))
+    }
+
+    pub(crate) fn into_bytes(self, limit: usize) -> Result<Bytes, crate::Error> {
+        let bytes = match self.0 {
+            PayloadData::Owned(json) => serde_json::to_vec(&json)?.into(),
+            PayloadData::Shared(data) => data.1.clone(),
+        };
+        checked_body(bytes, limit)
+    }
+
     /// Start with an empty `aps` dictionary, for example for a badge-only push.
     pub fn new() -> Self {
         Self::default()
@@ -242,19 +291,25 @@ impl Payload {
         if !value.is_object() || value.get("aps").is_some_and(|aps| !aps.is_object()) {
             return Err(PayloadError::InvalidDictionary);
         }
-        Ok(Self(value))
+        Ok(Self::from_object(value))
     }
 
     /// Borrow the body as it will appear on the wire.
     #[must_use]
     pub fn as_json(&self) -> &Value {
-        &self.0
+        match &self.0 {
+            PayloadData::Owned(json) => json,
+            PayloadData::Shared(data) => &data.0,
+        }
     }
 
     /// Consume the builder without reserializing the JSON body.
     #[must_use]
     pub fn into_json(self) -> Value {
-        self.0
+        match self.0 {
+            PayloadData::Owned(json) => json,
+            PayloadData::Shared(data) => Arc::unwrap_or_clone(data).0,
+        }
     }
 
     /// Set a title and body in a dictionary alert.
@@ -285,7 +340,7 @@ impl Payload {
     /// Notify a managed device using its PushMagic string. Send this body
     /// alone with the MDM push type, without adding any `aps` fields.
     pub fn mdm(push_magic: impl Into<String>) -> Self {
-        Self(json!({"mdm": push_magic.into()}))
+        Self::from_object(json!({"mdm": push_magic.into()}))
     }
 
     /// Construct a legacy Safari website push with URL format arguments.
@@ -300,14 +355,13 @@ impl Payload {
         let mut payload = Self::alert(title, body);
         let action = action.into();
         if !action.is_empty() {
-            payload.0["aps"]["alert"]["action"] = Value::String(action);
+            payload = payload.edit(|json| json["aps"]["alert"]["action"] = Value::String(action));
         }
         payload.field("url-args", json!(url_args))
     }
 
-    fn field(mut self, key: &str, value: impl Into<Value>) -> Self {
-        self.0["aps"][key] = value.into();
-        self
+    fn field(self, key: &str, value: impl Into<Value>) -> Self {
+        self.edit(|json| json["aps"][key] = value.into())
     }
 
     /// Set the icon badge number. Zero removes the badge.
@@ -367,7 +421,7 @@ impl Payload {
     /// Insert or replace application data alongside `aps`. Apple-defined
     /// top-level keys are reserved. Serialization errors are returned.
     pub fn custom(
-        mut self,
+        self,
         key: impl Into<String>,
         value: impl Serialize,
     ) -> Result<Self, PayloadError> {
@@ -375,7 +429,17 @@ impl Payload {
         if matches!(key.as_str(), "aps" | "mdm") {
             return Err(PayloadError::ReservedKey);
         }
-        self.0[key] = serde_json::to_value(value)?;
-        Ok(self)
+        let value = serde_json::to_value(value)?;
+        Ok(self.edit(|json| json[key] = value))
     }
+}
+
+fn checked_body(bytes: Bytes, limit: usize) -> Result<Bytes, crate::Error> {
+    if bytes.len() > limit {
+        return Err(crate::Error::PayloadTooLarge {
+            actual: bytes.len(),
+            limit,
+        });
+    }
+    Ok(bytes)
 }

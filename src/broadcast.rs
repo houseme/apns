@@ -141,14 +141,7 @@ impl Broadcast {
         if let Some(id) = self.request_id {
             request = request.header("apns-request-id", id.to_string());
         }
-        let body = serde_json::to_vec(&self.payload)?;
-        if body.len() > 5120 {
-            return Err(Error::PayloadTooLarge {
-                actual: body.len(),
-                limit: 5120,
-            });
-        }
-        Ok(request.body(body.into())?)
+        Ok(request.body(self.payload.into_bytes(5120)?)?)
     }
 }
 

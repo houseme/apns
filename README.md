@@ -88,6 +88,10 @@ routing to a visible notification.
   with a `NonZeroUsize` to share one limit across clones, batches and channel
   operations. Waiting counts toward the submission timeout. Cancellation
   and delayed retry sleeps release the slot. The limit also caps each stream’s input window.
+- **Reuse a payload across devices (unreleased).** Call `let payload = payload.into_shared()?;`
+  once, then pass `payload.clone()`
+  to each notification. Clones share the JSON and encoded body. Changes to a
+  clone stay local to it. Device tokens, headers and size checks remain per request.
 - **Choose how to consume results.** `send_stream` yields each result with its
   input index as it completes. `send_batch` returns results in input order.
   Both limit concurrency.
@@ -110,10 +114,13 @@ cargo test --locked --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 scripts/stress.sh 10000 32
 APNS_STRESS_LIMIT=128 scripts/stress.sh 100000 512
+APNS_STRESS_FANOUT=1 scripts/stress.sh 60000 128
 ```
 
 The [load test](scripts/stress.sh) takes a request count and a concurrency
-window. Set `APNS_STRESS_LIMIT` to try a smaller shared limit. Compare throughput,
+window. Set `APNS_STRESS_LIMIT` to try a smaller shared limit. Set
+`APNS_STRESS_FANOUT=1` to reuse an alert with a 2 KiB custom field across
+requests after warm-up. The default builds a new alert each time. Compare throughput,
 failures and p50/p95/p99 on the same host. Latency starts when the stream
 pulls a notification, excluding time waiting in the input iterator.
 Traffic stays on a local TLS connection.

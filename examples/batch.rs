@@ -24,7 +24,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => Response::new(Bytes::new()),
     });
     let registrations = [("01", 1000), ("02", 1500), ("03", 2000)];
-    let update = Payload::background().custom("sync", "inbox")?;
+    let update = Payload::background()
+        .custom("sync", "inbox")?
+        .into_shared()?;
     let pushes = registrations.iter().map(|(token, _)| {
         Notification::new(*token, "com.example.app", update.clone()).collapse_id("inbox")
     });

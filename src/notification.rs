@@ -314,19 +314,12 @@ impl Notification {
             }
             request = request.header("apns-collapse-id", id.as_bytes());
         }
-        let bytes = serde_json::to_vec(data)?;
         let limit = if self.kind == PushType::Voip {
             5120
         } else {
             4096
         };
-        if bytes.len() > limit {
-            return Err(Error::PayloadTooLarge {
-                actual: bytes.len(),
-                limit,
-            });
-        }
-        Ok(request.body(Bytes::from(bytes))?)
+        Ok(request.body(self.payload.into_bytes(limit)?)?)
     }
 }
 

@@ -117,7 +117,9 @@ impl LiveActivity {
         if !self.payload.as_json()["aps"]["alert"].is_object() {
             return Err(PayloadError::InvalidActivity("alert"));
         }
-        self.payload.0["aps"]["alert"]["sound"] = Value::String(name.into());
+        self.payload = self
+            .payload
+            .edit(|json| json["aps"]["alert"]["sound"] = Value::String(name.into()));
         Ok(self)
     }
 

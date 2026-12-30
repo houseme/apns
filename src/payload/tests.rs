@@ -281,3 +281,63 @@ fn safari_omits_empty_action_but_preserves_empty_url_arguments() {
         json!({"aps":{"alert":{"title":"News","body":"Update"},"url-args":[]}})
     );
 }
+
+#[test]
+fn fanout_reuses_encoded_bytes_and_isolates_edits() {
+    let payload = Payload::body("hello")
+        .custom("id", 1)
+        .unwrap()
+        .into_shared()
+        .unwrap();
+    assert!(Payload::body("x".repeat(5120)).into_shared().is_err());
+    let original = payload.clone().into_bytes(4096).unwrap();
+    let copy: Payload = serde_json::from_slice(&original).unwrap();
+    assert_eq!(payload, copy);
+    assert_eq!(serde_json::to_vec(&payload).unwrap(), original);
+    let edited = payload.clone().badge(3).custom("id", 2).unwrap();
+    assert_eq!(
+        payload.clone().into_bytes(4096).unwrap().as_ptr(),
+        original.as_ptr()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&edited.into_bytes(4096).unwrap()).unwrap(),
+        json!({"aps":{"alert":"hello","badge":3},"id":2})
+    );
+
+    // Mutation must invalidate the cache even after the last other owner drops.
+    let changed = payload.badge(0).into_bytes(4096).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&changed).unwrap(),
+        json!({"aps":{"alert":"hello","badge":0},"id":1})
+    );
+}
+
+#[test]
+fn concurrent_fanout_shares_one_body_and_preserves_route_limits() {
+    use crate::{Error, Notification, PushType};
+    let payload = Payload::body("x".repeat(4200)).into_shared().unwrap();
+    let start = std::sync::Barrier::new(8);
+    let bodies = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    Notification::new("00", "org.example", payload.clone())
+                        .push_type(PushType::Voip)
+                        .into_request()
+                        .unwrap()
+                        .into_body()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(bodies.iter().all(|b| b.as_ptr() == bodies[0].as_ptr()));
+    assert!(
+        matches!(Notification::new("01","org.example",payload).into_request(),
+        Err(Error::PayloadTooLarge{actual,limit:4096}) if actual==bodies[0].len())
+    );
+}

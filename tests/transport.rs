@@ -667,7 +667,25 @@ async fn stress_loopback() {
         builder = builder.max_in_flight(limit);
     }
     let client = builder.build().unwrap();
-    let push = || Notification::new(DEVICE, TOPIC, Payload::alert("Test", "Loopback"));
+    let fanout = std::env::var("APNS_STRESS_FANOUT").as_deref() == Ok("1");
+    let shared = fanout.then(|| {
+        Payload::alert("Test", "Loopback")
+            .badge(3)
+            .sound("default")
+            .custom("body", "x".repeat(2048))
+            .unwrap()
+            .into_shared()
+            .unwrap()
+    });
+    let push = || {
+        Notification::new(
+            DEVICE,
+            TOPIC,
+            shared
+                .clone()
+                .unwrap_or_else(|| Payload::alert("Test", "Loopback")),
+        )
+    };
     client.send(push()).await.unwrap();
     gateway.requests.try_recv().unwrap();
     let started = vec![std::cell::Cell::new(None); count];
@@ -690,7 +708,7 @@ async fn stress_loopback() {
     latencies.sort_unstable();
     let percentile = |p: usize| latencies[(count * p).div_ceil(100) - 1];
     println!(
-        "requests={count} concurrency={concurrency} window={} failures={failures} elapsed={elapsed:?} req/s={:.1} p50={:?} p95={:?} p99={:?}",
+        "requests={count} fanout={fanout} concurrency={concurrency} window={} failures={failures} elapsed={elapsed:?} req/s={:.1} p50={:?} p95={:?} p99={:?}",
         limit.map_or(concurrency, |cap| cap.min(concurrency)),
         count as f64 / elapsed.as_secs_f64(),
         percentile(50),

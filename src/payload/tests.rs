@@ -283,6 +283,26 @@ fn safari_omits_empty_action_but_preserves_empty_url_arguments() {
 }
 
 #[test]
+fn oversized_writes_stop_growing_the_buffer_but_keep_counting() {
+    use std::io::Write;
+
+    let mut writer = BodyWriter {
+        bytes: Vec::new(),
+        actual: 0,
+        limit: 4096,
+    };
+    writer.write_all(&[0; 4096]).unwrap();
+    assert_eq!(writer.bytes.len(), 4096);
+    let capacity = writer.bytes.capacity();
+    for _ in 0..256 {
+        writer.write_all(&[0; 4096]).unwrap();
+    }
+    assert_eq!(writer.actual, 257 * 4096);
+    assert_eq!(writer.bytes.len(), 4096);
+    assert_eq!(writer.bytes.capacity(), capacity);
+}
+
+#[test]
 fn fanout_reuses_encoded_bytes_and_isolates_edits() {
     let payload = Payload::body("hello")
         .custom("id", 1)

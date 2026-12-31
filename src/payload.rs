@@ -1,10 +1,12 @@
 //! Owned APNs payloads. Delivery headers and device tokens stay outside the JSON body.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, io, sync::Arc};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::Error;
 
 mod activity;
 pub use activity::LiveActivity;
@@ -264,20 +266,22 @@ impl Payload {
     /// Encode once before cloning for multiple devices. A subsequent edit
     /// returns an independent, ordinary payload. Each send still validates
     /// its push type and byte limit. No device token or headers are shared.
-    pub fn into_shared(self) -> Result<Self, crate::Error> {
+    pub fn into_shared(self) -> Result<Self, Error> {
         let PayloadData::Owned(json) = self.0 else {
             return Ok(self);
         };
-        let bytes = checked_body(serde_json::to_vec(&json)?.into(), 5120)?;
+        let bytes = encode_body(&json, 5120)?;
         Ok(Self(PayloadData::Shared(Arc::new((json, bytes)))))
     }
 
-    pub(crate) fn into_bytes(self, limit: usize) -> Result<Bytes, crate::Error> {
-        let bytes = match self.0 {
-            PayloadData::Owned(json) => serde_json::to_vec(&json)?.into(),
-            PayloadData::Shared(data) => data.1.clone(),
-        };
-        checked_body(bytes, limit)
+    pub(crate) fn into_bytes(self, limit: usize) -> Result<Bytes, Error> {
+        match self.0 {
+            PayloadData::Owned(json) => encode_body(&json, limit),
+            PayloadData::Shared(data) => {
+                check_size(data.1.len(), limit)?;
+                Ok(data.1.clone())
+            }
+        }
     }
 
     /// Start with an empty `aps` dictionary, for example for a badge-only push.
@@ -434,12 +438,42 @@ impl Payload {
     }
 }
 
-fn checked_body(bytes: Bytes, limit: usize) -> Result<Bytes, crate::Error> {
-    if bytes.len() > limit {
-        return Err(crate::Error::PayloadTooLarge {
-            actual: bytes.len(),
-            limit,
-        });
+fn check_size(actual: usize, limit: usize) -> Result<(), Error> {
+    if actual > limit {
+        return Err(Error::PayloadTooLarge { actual, limit });
     }
-    Ok(bytes)
+    Ok(())
+}
+
+// Keep counting after overflow so PayloadTooLarge reports the full wire size
+// without allocating a second, potentially very large copy of the payload.
+struct BodyWriter {
+    bytes: Vec<u8>,
+    actual: usize,
+    limit: usize,
+}
+
+impl io::Write for BodyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.actual = self.actual.saturating_add(buf.len());
+        if self.actual <= self.limit {
+            self.bytes.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_body(json: &Value, limit: usize) -> Result<Bytes, Error> {
+    let mut body = BodyWriter {
+        bytes: Vec::with_capacity(128),
+        actual: 0,
+        limit,
+    };
+    serde_json::to_writer(&mut body, json)?;
+    check_size(body.actual, limit)?;
+    Ok(body.bytes.into())
 }

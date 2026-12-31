@@ -146,6 +146,22 @@ fn enforces_encoded_length_including_utf8_and_json_escaping() {
 }
 
 #[test]
+fn oversized_payloads_report_the_full_encoded_size_after_overflow() {
+    let payload = Payload::body("x".repeat(1024 * 1024))
+        .custom("tail", ["🎯", "\n\"\\", "\u{0}"])
+        .unwrap();
+    let encoded = serde_json::to_vec(&payload).unwrap().len();
+    assert!(matches!(
+        push(payload.clone()).into_request(),
+        Err(Error::PayloadTooLarge { actual, limit: 4096 }) if actual == encoded
+    ));
+    assert!(matches!(
+        payload.into_shared(),
+        Err(Error::PayloadTooLarge { actual, limit: 5120 }) if actual == encoded
+    ));
+}
+
+#[test]
 fn headers_are_separate_from_payload_and_debug_is_redacted() {
     let push = Notification::new("deadbeef", APP, Payload::body("secret"));
     let debug = format!("{push:?}");

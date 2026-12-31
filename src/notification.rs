@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 use crate::{Error, Payload, payload::string_array};
 
+const INVALID_BACKGROUND: &str = "background requires only content-available in aps and priority 5";
+
 /// Device notification routing. See [Apple's push types](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -143,19 +145,7 @@ impl Notification {
     /// for provider keys, multi-topic certificates and specialized push types.
     pub fn for_certificate(device: impl Into<String>, payload: impl Into<Payload>) -> Self {
         let payload = payload.into();
-        let data = payload.as_json();
-        let aps = &data["aps"];
-        let kind = if data.get("mdm").is_some() {
-            PushType::Mdm
-        } else if aps.get("event").is_some() {
-            PushType::LiveActivity
-        } else if aps["content-changed"] == true {
-            PushType::Widgets
-        } else if aps["content-available"] == 1 && !visible(aps) {
-            PushType::Background
-        } else {
-            PushType::Alert
-        };
+        let kind = payload.inferred_kind();
         Self {
             device: device.into(),
             topic: None,
@@ -220,56 +210,16 @@ impl Notification {
                 "expected a nonempty hexadecimal device token",
             ));
         }
-        let data = self.payload.as_json();
-        let aps = &data["aps"];
-        if data.get("mdm").is_some() && self.kind != PushType::Mdm {
-            return Err(Error::Invalid("MDM payload requires the mdm push type"));
-        }
-        if aps.get("event").is_some() && self.kind != PushType::LiveActivity {
-            return Err(Error::Invalid(
-                "activity events require the liveactivity push type",
-            ));
-        }
-        if aps.get("content-changed").is_some()
-            && !matches!(self.kind, PushType::Widgets | PushType::Controls)
-        {
-            return Err(Error::Invalid(
-                "content-changed requires widgets or controls",
-            ));
-        }
+        self.payload.validate_for(self.kind)?;
         match self.kind {
-            PushType::Alert => validate_alert(aps)?,
             PushType::Background => {
-                if aps["content-available"] != 1
-                    || !aps.as_object().is_some_and(|fields| fields.len() == 1)
-                    || self.priority.is_some_and(|p| p != Priority::Normal)
-                {
-                    return Err(Error::Invalid(
-                        "background requires only content-available in aps and priority 5",
-                    ));
+                if self.priority.is_some_and(|p| p != Priority::Normal) {
+                    return Err(Error::Invalid(INVALID_BACKGROUND));
                 }
                 self.priority = Some(Priority::Normal);
             }
-            PushType::Mdm
-                if data["mdm"].as_str().is_none_or(str::is_empty)
-                    || data.as_object().is_none_or(|map| map.len() != 1) =>
-            {
-                return Err(Error::Invalid("MDM requires only a nonempty mdm field"));
-            }
-            PushType::Widgets | PushType::Controls
-                if aps["content-changed"] != true
-                    || visible(aps)
-                    || aps.get("content-available").is_some() =>
-            {
-                return Err(Error::Invalid(
-                    "widgets and controls require content-changed without visible or background fields",
-                ));
-            }
-            PushType::LiveActivity => {
-                self.payload.validate_activity()?;
-                if self.priority == Some(Priority::Low) {
-                    return Err(Error::Invalid("Live Activities require priority 5 or 10"));
-                }
+            PushType::LiveActivity if self.priority == Some(Priority::Low) => {
+                return Err(Error::Invalid("Live Activities require priority 5 or 10"));
             }
             _ => {}
         }
@@ -323,6 +273,78 @@ impl Notification {
     }
 }
 
+impl Payload {
+    pub(crate) fn inferred_kind(&self) -> PushType {
+        if let Some(kind) = self.validated_kind() {
+            return kind;
+        }
+        let data = self.as_json();
+        let aps = &data["aps"];
+        if data.get("mdm").is_some() {
+            PushType::Mdm
+        } else if aps.get("event").is_some() {
+            PushType::LiveActivity
+        } else if aps["content-changed"] == true {
+            PushType::Widgets
+        } else if aps["content-available"] == 1 && !visible(aps) {
+            PushType::Background
+        } else {
+            PushType::Alert
+        }
+    }
+
+    // Only immutable JSON checks belong here. Priority and headers are per device.
+    pub(crate) fn validate_for(&self, kind: PushType) -> Result<(), Error> {
+        if self.validated_kind() == Some(kind) {
+            return Ok(());
+        }
+        let data = self.as_json();
+        let aps = &data["aps"];
+        if data.get("mdm").is_some() && kind != PushType::Mdm {
+            return Err(Error::Invalid("MDM payload requires the mdm push type"));
+        }
+        if aps.get("event").is_some() && kind != PushType::LiveActivity {
+            return Err(Error::Invalid(
+                "activity events require the liveactivity push type",
+            ));
+        }
+        if aps.get("content-changed").is_some()
+            && !matches!(kind, PushType::Widgets | PushType::Controls)
+        {
+            return Err(Error::Invalid(
+                "content-changed requires widgets or controls",
+            ));
+        }
+        match kind {
+            PushType::Alert => validate_alert(aps)?,
+            PushType::Background
+                if aps["content-available"] != 1
+                    || !aps.as_object().is_some_and(|fields| fields.len() == 1) =>
+            {
+                return Err(Error::Invalid(INVALID_BACKGROUND));
+            }
+            PushType::Mdm
+                if data["mdm"].as_str().is_none_or(str::is_empty)
+                    || data.as_object().is_none_or(|map| map.len() != 1) =>
+            {
+                return Err(Error::Invalid("MDM requires only a nonempty mdm field"));
+            }
+            PushType::Widgets | PushType::Controls
+                if aps["content-changed"] != true
+                    || visible(aps)
+                    || aps.get("content-available").is_some() =>
+            {
+                return Err(Error::Invalid(
+                    "widgets and controls require content-changed without visible or background fields",
+                ));
+            }
+            PushType::LiveActivity => self.validate_activity()?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn visible(aps: &Value) -> bool {
     ["alert", "badge", "sound"]
         .iter()
@@ -330,7 +352,7 @@ fn visible(aps: &Value) -> bool {
 }
 
 // Payload::raw and Deserialize preserve unknown keys. Check the standard fields
-// here, after the caller has selected the final push type.
+// here whenever validating an alert route.
 fn validate_alert(aps: &Value) -> Result<(), Error> {
     if !visible(aps) {
         return Err(Error::Invalid("alert requires an alert, badge or sound"));

@@ -89,9 +89,10 @@ routing to a visible notification.
   operations. Waiting counts toward the submission timeout. Cancellation
   and delayed retry sleeps release the slot. The limit also caps each stream’s input window.
 - **Reuse a payload across devices (unreleased).** Call `let payload = payload.into_shared()?;`
-  once, then pass `payload.clone()`
-  to each notification. Clones share the JSON and encoded body. Changes to a
-  clone stay local to it. Device tokens, headers and size checks remain per request.
+  once, then pass `payload.clone()` to each notification. Clones reuse the
+  encoded body and successful validation for the inferred push type. Selecting
+  a different push type rechecks the body. Editing a clone clears its cache.
+  Device tokens, headers and size limits are checked for every request.
 - **Choose how to consume results.** `send_stream` yields each result with its
   input index as it completes. `send_batch` returns results in input order.
   Both limit concurrency.

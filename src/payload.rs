@@ -6,7 +6,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::Error;
+use crate::{Error, PushType};
 
 mod activity;
 pub use activity::LiveActivity;
@@ -211,7 +211,10 @@ pub struct Payload(PayloadData);
 #[derive(Clone)]
 enum PayloadData {
     Owned(Value),
-    Shared(Arc<(Value, Bytes)>),
+    Shared {
+        data: Arc<(Value, Bytes)>,
+        validated_kind: Option<PushType>,
+    },
 }
 
 impl PartialEq for Payload {
@@ -263,21 +266,34 @@ impl Payload {
         Self::from_object(json)
     }
 
-    /// Encode once before cloning for multiple devices. A subsequent edit
-    /// returns an independent, ordinary payload. Each send still validates
-    /// its push type and byte limit. No device token or headers are shared.
+    /// Encode once and reuse successful validation for the inferred push type.
+    /// Editing a clone discards its cached bytes and validation. Each send
+    /// checks routing overrides, headers and the applicable byte limit.
     pub fn into_shared(self) -> Result<Self, Error> {
-        let PayloadData::Owned(json) = self.0 else {
+        if matches!(self.0, PayloadData::Shared { .. }) {
             return Ok(self);
-        };
-        let bytes = encode_body(&json, 5120)?;
-        Ok(Self(PayloadData::Shared(Arc::new((json, bytes)))))
+        }
+        let bytes = encode_body(self.as_json(), 5120)?;
+        let kind = self.inferred_kind();
+        // A caller may still select another push type before sending.
+        let validated_kind = self.validate_for(kind).is_ok().then_some(kind);
+        Ok(Self(PayloadData::Shared {
+            data: Arc::new((self.into_json(), bytes)),
+            validated_kind,
+        }))
+    }
+
+    pub(crate) fn validated_kind(&self) -> Option<PushType> {
+        match self.0 {
+            PayloadData::Owned(_) => None,
+            PayloadData::Shared { validated_kind, .. } => validated_kind,
+        }
     }
 
     pub(crate) fn into_bytes(self, limit: usize) -> Result<Bytes, Error> {
         match self.0 {
             PayloadData::Owned(json) => encode_body(&json, limit),
-            PayloadData::Shared(data) => {
+            PayloadData::Shared { data, .. } => {
                 check_size(data.1.len(), limit)?;
                 Ok(data.1.clone())
             }
@@ -303,7 +319,7 @@ impl Payload {
     pub fn as_json(&self) -> &Value {
         match &self.0 {
             PayloadData::Owned(json) => json,
-            PayloadData::Shared(data) => &data.0,
+            PayloadData::Shared { data, .. } => &data.0,
         }
     }
 
@@ -312,7 +328,7 @@ impl Payload {
     pub fn into_json(self) -> Value {
         match self.0 {
             PayloadData::Owned(json) => json,
-            PayloadData::Shared(data) => Arc::unwrap_or_clone(data).0,
+            PayloadData::Shared { data, .. } => Arc::unwrap_or_clone(data).0,
         }
     }
 

@@ -162,6 +162,46 @@ fn oversized_payloads_report_the_full_encoded_size_after_overflow() {
 }
 
 #[test]
+fn shared_payloads_still_check_overrides_priorities_and_edits() {
+    let silent = Payload::background().into_shared().unwrap();
+    let request = push(silent.clone()).into_request().unwrap();
+    assert_eq!(request.headers()["apns-push-type"], "background");
+    assert_eq!(request.headers()["apns-priority"], "5");
+    let visible = silent.clone().badge(1).into_shared().unwrap();
+    let request = push(visible.clone()).into_request().unwrap();
+    assert_eq!(request.headers()["apns-push-type"], "alert");
+    assert!(!request.headers().contains_key("apns-priority"));
+
+    let activity = LiveActivity::update(1, json!({}))
+        .unwrap()
+        .into_payload()
+        .into_shared()
+        .unwrap();
+    for invalid in [
+        push(silent).priority(Priority::High),
+        push(visible).push_type(PushType::Background),
+        push(activity.clone()).priority(Priority::Low),
+        push(activity).push_type(PushType::Alert),
+        push(Payload::mdm("magic").into_shared().unwrap().badge(1)),
+        push(Payload::widgets().into_shared().unwrap()).push_type(PushType::Alert),
+    ] {
+        assert!(matches!(invalid.into_request(), Err(Error::Invalid(_))));
+    }
+
+    // The inferred alert is invalid, but the caller may choose a different route.
+    let specialized = Payload::new().into_shared().unwrap();
+    assert!(matches!(
+        push(specialized.clone()).into_request(),
+        Err(Error::Invalid(_))
+    ));
+    let voip = push(specialized)
+        .push_type(PushType::Voip)
+        .into_request()
+        .unwrap();
+    assert_eq!(voip.headers()["apns-topic"], "org.example.app.voip");
+}
+
+#[test]
 fn headers_are_separate_from_payload_and_debug_is_redacted() {
     let push = Notification::new("deadbeef", APP, Payload::body("secret"));
     let debug = format!("{push:?}");
